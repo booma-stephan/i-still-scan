@@ -1,0 +1,70 @@
+import Foundation
+import ScanDeskBridge
+import XCTest
+@testable import ScanDesk
+
+final class LocalMCPTests: XCTestCase {
+    @MainActor
+    func testSessionsExpireIndependentlyAndDoNotEnterHistory() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = LocalMCP(defaults: defaults)
+        let first = MCPClientIdentity(name: "Codex")
+        let second = MCPClientIdentity(name: "Claude")
+        let start = ContinuousClock.now
+
+        local.updateSession(.init(.heartbeat, client: first), now: start)
+        local.updateSession(.init(.heartbeat, client: second), now: start.advanced(by: .seconds(5)))
+        XCTAssertEqual(local.clients.map(\.name), ["Claude", "Codex"])
+        local.expireClients(now: start.advanced(by: .seconds(16)))
+        XCTAssertEqual(local.clients, [second])
+        local.updateSession(.init(.disconnect, client: second), now: start.advanced(by: .seconds(17)))
+        XCTAssertTrue(local.clients.isEmpty)
+        XCTAssertTrue(local.activity.isEmpty)
+    }
+
+    @MainActor
+    func testActivityRetainsMetadataAcrossLaunchesAndKeepsTheNewestHundred() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = LocalMCP(defaults: defaults)
+        for _ in 0..<101 { local.record(.init(command: .status), reply: .init()) }
+
+        var export = ScanRequest(command: .exportPDF, filename: "private-name.pdf")
+        export.client = MCPClientIdentity(name: "Test\nClient")
+        local.record(export, reply: .init(job: ScanJob()))
+        local.record(.init(command: .getOCRText), reply: .init(error: "private response"))
+
+        let restored = LocalMCP(defaults: defaults)
+        XCTAssertEqual(restored.activity.count, 100)
+        XCTAssertEqual(restored.activity[0].command, .getOCRText)
+        XCTAssertEqual(restored.activity[0].outcome, .failed)
+        XCTAssertEqual(restored.activity[1].clientName, "Test Client")
+        XCTAssertEqual(restored.activity[1].outcome, .accepted)
+        let saved = try XCTUnwrap(defaults.data(forKey: "localMCPActivity"))
+        let contents = String(decoding: saved, as: UTF8.self)
+        XCTAssertFalse(contents.contains("private-name.pdf"))
+        XCTAssertFalse(contents.contains("private response"))
+        XCTAssertTrue(restored.clients.isEmpty)
+
+        restored.clearActivity()
+        XCTAssertTrue(LocalMCP(defaults: defaults).activity.isEmpty)
+    }
+
+    func testBridgeDecodesSessionEventsAndLegacyToolRequests() throws {
+        let client = MCPClientIdentity(name: "Scan Desk Test Host")
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(BridgeRequest.self, from: Data(#"{"command":"status"}"#.utf8))
+        guard case .tool(let request) = legacy else { return XCTFail("Expected a tool request.") }
+        XCTAssertEqual(request.command, .status)
+        XCTAssertNil(request.client)
+
+        let frame = try JSONEncoder().encode(MCPSessionUpdate(.heartbeat, client: client))
+        let session = try decoder.decode(BridgeRequest.self, from: frame)
+        guard case .session(let update) = session else { return XCTFail("Expected a session update.") }
+        XCTAssertEqual(update.sessionEvent, .heartbeat)
+        XCTAssertEqual(update.client, client)
+    }
+}
