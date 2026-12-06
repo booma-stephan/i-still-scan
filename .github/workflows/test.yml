@@ -18,4 +18,5 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Swift tests
-        run: swift test
+        # Keep the live Vision OCR redaction check for local Macs.
+        run: swift test --skip 'RedactionTests/testMCPRedactionSearchRequiresReviewBeforeOutput$'
