@@ -9,6 +9,10 @@
 
 I Still Scan is a native Mac app for everyday paperwork. File a stack of official letters, fill in and sign a form, or get a month of receipts ready for your accountant.
 
+[Build from source](#build-from-source) · [User guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-a-local-mcp-client) · [Try a sample](#try-a-sample-batch)
+
+macOS 14+ · MIT-licensed app source · In development
+
 ## Features
 
 - **Scan a stack or bring your own pages.** Use a compatible flatbed or document feeder, import images and PDFs, or scan with a nearby iPhone or iPad. Use automatic duplex on supported scanners or pair two passes from a single-sided feeder.
@@ -21,13 +25,27 @@ I Still Scan is a native Mac app for everyday paperwork. File a stack of officia
 
 Connect Codex, Claude Desktop, or another compatible local MCP client. An assistant can start a scan, read page text, send filename and redaction suggestions for review, and export the current batch to a folder you choose.
 
-Try asking, “Read this batch and suggest a filename for each letter. Tell me which pages belong together.” Review the proposed groups and save each one using **Save Selected Pages**. For a single document, the assistant can send its suggested name directly to the **Rename** dialog for you to review and apply.
+For a single document, the assistant can send its suggested name directly to the **Rename** dialog for you to review and apply. For a mixed batch, ask it to propose page groups and filenames, then save the groups you select.
 
 OCR runs on your Mac. When a connected client requests text, the app sends that text to the client, whose model may process it off-device. [Set up a local MCP client](docs/usage.md#connect-a-local-mcp-client).
 
+## Try a sample batch
+
+The [sample PDF](docs/samples/everyday-paperwork.pdf) contains five pages of fictional paperwork in German. Download it and choose **Import Files** in the app. You can try the workflow without a scanner.
+
+1. Select the two pages of the fee notice, then choose **Page Tools → Save Selected Pages…** to make a PDF for filing.
+2. Open **Markup** on the form to add text and a practice signature. Select the two receipts to export them together for an accountant.
+3. To try OCR or MCP text retrieval with this image-based sample, [set up Indra on Apple silicon](docs/usage.md#run-on-your-mac). In a connected client, ask “Read this batch. Suggest which pages belong together and a filename for each group.” Review the suggestions, then choose which pages to save.
+
+## Will it work with my scanner?
+
+I Still Scan uses macOS Image Capture to discover scanners. Check that your scanner appears in Apple's **Image Capture** app, then look for it under **Scan Setup** in I Still Scan. Feeder and duplex options depend on what the scanner reports.
+
+We tested a **Brother DCP-9022CDW** at 300 dpi, paired two single-sided feeder passes, and verified the page order and searchable text in the exported PDF. [Read the test notes](docs/usage.md#scanner-integration-evidence). If you run into trouble with your scanner, [report the model and connection type](https://github.com/booma-stephan/i-still-scan/issues/new/choose).
+
 ## Build from source
 
-The project is in active development and currently available as source. It targets macOS 14 or later and is developed with Xcode 27 and Swift Package Manager.
+The project is currently available as source and is developed with Xcode 27 and Swift Package Manager.
 
 ```sh
 ./scripts/build-app.sh
