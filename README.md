@@ -13,6 +13,8 @@ I Still Scan is a native Mac app for everyday paperwork. File a stack of officia
 
 macOS 14+ · MIT-licensed app source · In development
 
+![I Still Scan development build showing five fictional pages, with a fee notice selected](docs/media/workspace.png)
+
 ## Features
 
 - **Scan a stack or bring your own pages.** Use a compatible flatbed or document feeder, import images and PDFs, or scan with a nearby iPhone or iPad. Use automatic duplex on supported scanners or pair two passes from a single-sided feeder.
@@ -29,6 +31,14 @@ For a single document, the assistant can send its suggested name directly to the
 
 OCR runs on your Mac. When a connected client requests text, the app sends that text to the client, whose model may process it off-device. [Set up a local MCP client](docs/usage.md#connect-a-local-mcp-client).
 
+In this 33-second demo, Codex reads the sample batch, groups the pages, and sends a filename to I Still Scan for review.
+
+https://github.com/user-attachments/assets/c6d1b3ce-14d2-4f78-ba63-25f988981758
+
+[Demo video (MP4)](docs/media/i-still-scan-mcp-demo.mp4)
+
+![Rename dialog showing the filename suggested by Codex and the Apply button](docs/media/filename-review.png)
+
 ## Try a sample batch
 
 The [sample PDF](docs/samples/everyday-paperwork.pdf) contains five pages of fictional paperwork in German. Download it and choose **Import Files** in the app. You can try the workflow without a scanner.
@@ -36,6 +46,8 @@ The [sample PDF](docs/samples/everyday-paperwork.pdf) contains five pages of fic
 1. Select the two pages of the fee notice, then choose **Page Tools → Save Selected Pages…** to make a PDF for filing.
 2. Open **Markup** on the form to add text and a practice signature. Select the two receipts to export them together for an accountant.
 3. To try OCR or MCP text retrieval with this image-based sample, [set up Indra on Apple silicon](docs/usage.md#run-on-your-mac). In a connected client, ask “Read this batch. Suggest which pages belong together and a filename for each group.” Review the suggestions, then choose which pages to save.
+
+<img src="docs/media/markup.png" width="480" alt="A fictional room-use form open in I Still Scan with the Text, Note, Sign, and Redact tools visible">
 
 ## Will it work with my scanner?
 
