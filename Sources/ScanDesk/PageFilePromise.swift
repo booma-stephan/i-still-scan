@@ -8,12 +8,13 @@ final class PageFilePromise: NSObject, NSFilePromiseProviderDelegate {
         case pdfPage(Int)
         case originalImage
         case imageFrame(Int)
+        case cleanPage(DocumentPage)
         case editedPage(DocumentPage)
     }
 
     private static let writes: OperationQueue = {
         let queue = OperationQueue()
-        queue.name = "Scan Desk page copies"
+        queue.name = "I Still Scan page copies"
         queue.maxConcurrentOperationCount = 2
         queue.qualityOfService = .userInitiated
         return queue
@@ -25,8 +26,11 @@ final class PageFilePromise: NSObject, NSFilePromiseProviderDelegate {
     private let directory: URL
     private let source: URL
 
-    init(page: DocumentPage, number: Int, pageCount: Int) throws {
-        if page.hasRedactions || !page.adjustments.isOriginal || page.markup != page.sourceMarkup {
+    init(page: DocumentPage, number: Int, pageCount: Int, cleanCopy: Bool = false) throws {
+        if cleanCopy {
+            type = .pdf
+            content = .cleanPage(page)
+        } else if page.hasRedactions || !page.adjustments.isOriginal || page.markup != page.sourceMarkup {
             type = .pdf
             content = .editedPage(page)
         } else {
@@ -105,6 +109,16 @@ final class PageFilePromise: NSObject, NSFilePromiseProviderDelegate {
         let staging = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
         defer { try? files.removeItem(at: staging) }
         switch content {
+        case .cleanPage(let original):
+            let snapshot = DocumentPage(file: source, name: original.name, content: original.content,
+                                        scannerDPI: original.scannerDPI, adjustments: original.adjustments, markup: original.markup)
+            let bitmap = try snapshot.sanitizedBitmap()
+            var box = CGRect(origin: .zero, size: bitmap.size)
+            guard let context = CGContext(staging as CFURL, mediaBox: &box, nil) else { throw ScanDeskError.pdfWriter }
+            context.beginPDFPage(nil)
+            context.draw(bitmap.image, in: box)
+            context.endPDFPage()
+            context.closePDF()
         case .editedPage(let original):
             let snapshot = DocumentPage(file: source, name: original.name, content: original.content,
                                         scannerDPI: original.scannerDPI, adjustments: original.adjustments, markup: original.markup)

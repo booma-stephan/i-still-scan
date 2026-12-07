@@ -9,9 +9,9 @@
 
 I Still Scan is a native Mac app for everyday paperwork. File a stack of official letters, fill in and sign a form, or get a month of receipts ready for your accountant.
 
-[Build from source](#build-from-source) · [User guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-a-local-mcp-client) · [Try a sample](#try-a-sample-batch)
+[Download for Mac](https://github.com/booma-stephan/i-still-scan/releases/latest) · [Build from source](#build-from-source) · [User guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-agent) · [Try a sample](#try-a-sample-batch)
 
-macOS 14+ · MIT-licensed app source · In development
+Signed download for Apple silicon and macOS 15+ · MIT-licensed app source
 
 ![I Still Scan development build showing five fictional pages, with a fee notice selected](docs/media/workspace.png)
 
@@ -29,7 +29,7 @@ Connect Codex, Claude Desktop, or another compatible local MCP client. An assist
 
 For a single document, the assistant can send its suggested name directly to the **Rename** dialog for you to review and apply. For a mixed batch, ask it to propose page groups and filenames, then save the groups you select.
 
-OCR runs on your Mac. When a connected client requests text, the app sends that text to the client, whose model may process it off-device. [Set up a local MCP client](docs/usage.md#connect-a-local-mcp-client).
+OCR runs on your Mac. When a connected client requests text, the app sends that text to the client, whose model may process it off-device. [Set up a local MCP client](docs/usage.md#connect-an-agent).
 
 In this 33-second demo, Codex reads the sample batch, groups the pages, and sends a filename to I Still Scan for review.
 
@@ -45,7 +45,7 @@ The [sample PDF](docs/samples/everyday-paperwork.pdf) contains five pages of fic
 
 1. Select the two pages of the fee notice, then choose **Page Tools → Save Selected Pages…** to make a PDF for filing.
 2. Open **Markup** on the form to add text and a practice signature. Select the two receipts to export them together for an accountant.
-3. To try OCR or MCP text retrieval with this image-based sample, [set up Indra on Apple silicon](docs/usage.md#run-on-your-mac). In a connected client, ask “Read this batch. Suggest which pages belong together and a filename for each group.” Review the suggestions, then choose which pages to save.
+3. To try OCR or MCP text retrieval with this image-based sample, enable bundled Indra OCR. In a connected client, ask “Read this batch. Suggest which pages belong together and a filename for each group.” Review the suggestions, then choose which pages to save. [OCR setup](docs/usage.md#bundled-indra-ocr)
 
 <img src="docs/media/markup.png" width="480" alt="A fictional room-use form open in I Still Scan with the Text, Note, Sign, and Redact tools visible">
 
@@ -55,16 +55,20 @@ I Still Scan uses macOS Image Capture to discover scanners. Check that your scan
 
 We tested a **Brother DCP-9022CDW** at 300 dpi, paired two single-sided feeder passes, and verified the page order and searchable text in the exported PDF. [Read the test notes](docs/usage.md#scanner-integration-evidence). If you run into trouble with your scanner, [report the model and connection type](https://github.com/booma-stephan/i-still-scan/issues/new/choose).
 
+## Install on your Mac
+
+Download the signed DMG for Apple silicon and macOS 15 or later. Open it and drag **I Still Scan** to **Applications**. On first launch, **Agree and Enable OCR** activates the bundled Indra 1.2.0 engine for offline recognition. **Not Now** lets you continue with OCR disabled. [Download the DMG](https://github.com/booma-stephan/i-still-scan/releases/latest)
+
 ## Build from source
 
-The project is currently available as source and is developed with Xcode 27 and Swift Package Manager.
+The source build requires macOS 14 or later and uses Xcode 27 and Swift Package Manager.
 
 ```sh
 ./scripts/build-app.sh
-open ".build/Scan Desk.app"
+open ".build/I Still Scan.app"
 ```
 
-This build appears as **Scan Desk** on your Mac. See the [user guide](docs/usage.md) for scanner, OCR, and export setup.
+See the [user guide](docs/usage.md) for scanner, OCR, and export setup.
 
 ## Contribute
 

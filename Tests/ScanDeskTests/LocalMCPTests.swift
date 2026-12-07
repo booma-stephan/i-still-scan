@@ -25,6 +25,39 @@ final class LocalMCPTests: XCTestCase {
     }
 
     @MainActor
+    func testAgentStaysConnectedUntilAllPairedSessionsDisconnect() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = LocalMCP(defaults: defaults)
+        let token = try XCTUnwrap(local.pair(name: "Codex", scopes: []))
+        let grant = try XCTUnwrap(local.grants.first)
+        let first = MCPClientIdentity(name: "First session")
+        let second = MCPClientIdentity(name: "Second session")
+
+        func send(_ event: MCPSessionUpdate.Event, from client: MCPClientIdentity) {
+            let reply = local.dispatch(.session(.init(event, client: client, pairingToken: token))) { _ in
+                XCTFail("Session updates must not invoke a tool.")
+                return .init()
+            }
+            XCTAssertNil(reply.error)
+        }
+
+        send(.heartbeat, from: first)
+        send(.heartbeat, from: second)
+        XCTAssertEqual(local.clients.map(\.name), ["Codex"])
+        send(.disconnect, from: first)
+        XCTAssertEqual(local.clients.map(\.name), ["Codex"])
+        send(.disconnect, from: second)
+        XCTAssertTrue(local.clients.isEmpty)
+
+        send(.heartbeat, from: first)
+        send(.heartbeat, from: second)
+        local.revoke(grant.id)
+        XCTAssertTrue(local.clients.isEmpty)
+    }
+
+    @MainActor
     func testActivityRetainsMetadataAcrossLaunchesAndKeepsTheNewestHundred() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

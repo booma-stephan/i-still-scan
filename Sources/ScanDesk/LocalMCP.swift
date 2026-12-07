@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import ScanDeskBridge
@@ -11,7 +12,7 @@ struct MCPActivity: Codable, Identifiable {
     let timestamp: Date
     let clientName: String
     let command: ScanCommand
-    let outcome: Outcome
+    var outcome: Outcome
 }
 
 @MainActor
@@ -25,6 +26,101 @@ final class LocalMCP: ObservableObject {
     @Published private(set) var clients: [MCPClientIdentity] = []
     @Published private(set) var activity: [MCPActivity]
 
+    enum Scope: String, Codable, CaseIterable {
+        case scan = "Scan and pair pages"
+        case text = "Read document text and suggest edits"
+        case export = "Save PDF to the export folder"
+    }
+
+    struct Grant: Codable, Identifiable {
+        let id: UUID
+        let name: String
+        let digest: Data
+        let scopes: Set<Scope>
+    }
+
+    @Published private(set) var grants: [Grant]
+    private var pendingActivity: [UUID: UUID] = [:]
+    private var jobs: [UUID: [UUID]] = [:]
+    private var rates: [UUID: (start: ContinuousClock.Instant, calls: Int)] = [:]
+
+    func pair(name: String, scopes: Set<Scope>) -> String? {
+        guard grants.count < 16 else { return nil }
+        let token = UUID().uuidString + UUID().uuidString
+        grants.append(Grant(id: UUID(), name: MCPClientIdentity(name: name).name,
+                            digest: Data(SHA256.hash(data: Data(token.utf8))), scopes: scopes))
+        saveGrants()
+        return token
+    }
+
+    func revoke(_ id: UUID) {
+        grants.removeAll { $0.id == id }
+        jobs[id] = nil
+        rates[id] = nil
+        sessions = sessions.filter { $0.key.agent != id }
+        expireClients()
+        saveGrants()
+    }
+
+    private func saveGrants() {
+        defaults.set(try? JSONEncoder().encode(grants), forKey: "localMCPGrants")
+    }
+
+    func dispatch(_ frame: BridgeRequest, handler: (ScanRequest) -> ScanReply) -> ScanReply {
+        let token: String?
+        switch frame {
+        case .tool(let request): token = request.pairingToken
+        case .session(let update): token = update.pairingToken
+        }
+        guard let token, token.utf8.count == 72,
+              let grant = grants.first(where: { $0.digest == Data(SHA256.hash(data: Data(token.utf8))) }) else {
+            return ScanReply(error: "Pair this agent in I Still Scan → Agents → Setup and set SCAN_DESK_PAIRING_TOKEN.")
+        }
+        let client = MCPClientIdentity(id: grant.id, name: grant.name)
+        switch frame {
+        case .session(let update):
+            updateSession(.init(update.sessionEvent, client: client), connectionID: update.client.id)
+            return ScanReply()
+        case .tool(var request):
+            request.client = client
+            request.pairingToken = nil
+            let now = ContinuousClock.now
+            var rate = rates[grant.id] ?? (now, 0)
+            if rate.start.duration(to: now) >= .seconds(10) { rate = (now, 0) }
+            guard rate.calls < 60 else { return ScanReply(error: "Too many tool calls. Retry in ten seconds.") }
+            rate.calls += 1
+            rates[grant.id] = rate
+            let scope: Scope?
+            switch request.command {
+            case .status: scope = nil
+            case .getOCRText, .suggestPDFName, .suggestRedactions: scope = .text
+            case .exportPDF: scope = .export
+            case .startScan, .cancelScan, .pairDuplex: scope = .scan
+            }
+            var reply: ScanReply
+            var owned = jobs[grant.id] ?? []
+            if let scope, !grant.scopes.contains(scope) {
+                reply = ScanReply(error: "This tool requires ‘\(scope.rawValue)’. Pair this agent with that permission in I Still Scan → Agents → Setup.")
+            } else if let id = request.jobID, !owned.contains(id) {
+                reply = ScanReply(error: "This job is unavailable to this client.")
+            } else {
+                reply = handler(request)
+                if let id = reply.job?.id, !owned.contains(id) {
+                    owned = Array(owned.suffix(63)) + [id]
+                    jobs[grant.id] = owned
+                }
+                if var status = reply.status {
+                    if !owned.contains(where: { $0 == status.scanJob?.id }) { status.scanJob = nil }
+                    if !owned.contains(where: { $0 == status.exportJob?.id }) { status.exportJob = nil }
+                    if !owned.contains(where: { $0 == status.ocrJob?.id }) { status.ocrJob = nil }
+                    reply.status = status
+                }
+            }
+            record(request, reply: reply)
+            return reply
+        }
+    }
+
     private static let activityKey = "localMCPActivity"
     static let historyLimit = 100
     private static let sessionTimeout: Duration = .seconds(15)
@@ -34,11 +130,17 @@ final class LocalMCP: ObservableObject {
     private var socketPath: String?
     private var generation = UUID()
     private var activeConnections = 0
-    private var sessions: [UUID: (client: MCPClientIdentity, lastContact: ContinuousClock.Instant)] = [:]
+    private struct SessionKey: Hashable {
+        let agent: UUID
+        let connection: UUID
+    }
+
+    private var sessions: [SessionKey: (client: MCPClientIdentity, lastContact: ContinuousClock.Instant)] = [:]
     private var expirationTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        grants = defaults.data(forKey: "localMCPGrants").flatMap { try? JSONDecoder().decode([Grant].self, from: $0) } ?? []
         let saved = defaults.data(forKey: Self.activityKey)
             .flatMap { try? JSONDecoder().decode([MCPActivity].self, from: $0) } ?? []
         activity = Array(saved.prefix(Self.historyLimit))
@@ -63,7 +165,7 @@ final class LocalMCP: ObservableObject {
                 }
             }
         } catch {
-            self.error = "Could not enable Local MCP. \(error.localizedDescription)"
+            self.error = "Could not enable agent connections. \(error.localizedDescription)"
         }
     }
 
@@ -85,27 +187,42 @@ final class LocalMCP: ObservableObject {
 
     func clearActivity() {
         activity = []
+        pendingActivity.removeAll()
         defaults.removeObject(forKey: Self.activityKey)
     }
 
-    func updateSession(_ update: MCPSessionUpdate, now: ContinuousClock.Instant = .now) {
+    func updateSession(_ update: MCPSessionUpdate, connectionID: UUID? = nil, now: ContinuousClock.Instant = .now) {
+        let client = update.client
+        let key = SessionKey(agent: client.id, connection: connectionID ?? client.id)
         switch update.sessionEvent {
         case .heartbeat:
-            let client = MCPClientIdentity(id: update.client.id, name: update.client.name)
-            sessions[client.id] = (client, now)
+            sessions[key] = (client, now)
         case .disconnect:
-            sessions.removeValue(forKey: update.client.id)
+            sessions.removeValue(forKey: key)
         }
         expireClients(now: now)
     }
 
     func expireClients(now: ContinuousClock.Instant = .now) {
         sessions = sessions.filter { $0.value.lastContact.duration(to: now) < Self.sessionTimeout }
-        let connected = sessions.values.map(\.client).sorted {
+        let connected = Dictionary(sessions.values.map { ($0.client.id, $0.client) },
+                                   uniquingKeysWith: { first, _ in first }).values.sorted {
             if $0.name == $1.name { return $0.id.uuidString < $1.id.uuidString }
             return $0.name < $1.name
         }
         if clients != connected { clients = connected }
+    }
+
+    func finish(_ job: ScanJob) {
+        guard let entry = pendingActivity.removeValue(forKey: job.id),
+              let index = activity.firstIndex(where: { $0.id == entry }) else { return }
+        switch job.state {
+        case .completed: activity[index].outcome = .completed
+        case .failed: activity[index].outcome = .failed
+        case .cancelled: activity[index].outcome = .cancelled
+        case .running, .cancelling: return
+        }
+        if let saved = try? JSONEncoder().encode(activity) { defaults.set(saved, forKey: Self.activityKey) }
     }
 
     func record(_ request: ScanRequest, reply: ScanReply) {
@@ -122,7 +239,11 @@ final class LocalMCP: ObservableObject {
         let name = MCPClientIdentity(name: request.client?.name ?? "").name
         let entry = MCPActivity(id: UUID(), timestamp: .now, clientName: name,
                                 command: request.command, outcome: outcome)
+        if activity.count >= Self.historyLimit, let oldest = activity.last {
+            pendingActivity = pendingActivity.filter { $0.value != oldest.id }
+        }
         activity = [entry] + activity.prefix(Self.historyLimit - 1)
+        if let job = reply.job, outcome == .accepted, pendingActivity[job.id] == nil { pendingActivity[job.id] = entry.id }
         if let saved = try? JSONEncoder().encode(activity) { defaults.set(saved, forKey: Self.activityKey) }
     }
 
@@ -180,21 +301,13 @@ final class LocalMCP: ObservableObject {
         activeConnections += 1
         Task.detached { [weak self] in
             do {
-                try BridgeSocket.verifyPeer(descriptor)
+                try BridgeSocket.verifyPeer(descriptor, sibling: "scandesk-mcp")
                 let request = try BridgeSocket.read(BridgeRequest.self, from: descriptor)
                 let reply = await MainActor.run { [weak self] in
                     guard let self, self.generation == generation else {
-                        return ScanReply(error: "Local MCP was disabled in Scan Desk.")
+                        return ScanReply(error: "Agent connections were turned off in I Still Scan.")
                     }
-                    switch request {
-                    case .session(let update):
-                        self.updateSession(update)
-                        return ScanReply()
-                    case .tool(let request):
-                        let reply = handler(request)
-                        self.record(request, reply: reply)
-                        return reply
-                    }
+                    return self.dispatch(request, handler: handler)
                 }
                 try BridgeSocket.write(reply, to: descriptor)
             } catch {

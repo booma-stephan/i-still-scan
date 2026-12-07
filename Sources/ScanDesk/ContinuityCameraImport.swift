@@ -4,14 +4,19 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class ContinuityCameraImport: NSObject, ObservableObject, @preconcurrency NSServicesMenuRequestor {
-    typealias Receive = @MainActor ([DocumentImport.Input]) -> Bool
+    struct Receive {
+        let ready: @MainActor () -> Bool
+        let submit: @MainActor ([DocumentImport.Input]) -> Bool
+        @MainActor func callAsFunction(_ inputs: [DocumentImport.Input]) -> Bool { ready() && submit(inputs) }
+    }
     fileprivate var receive: Receive?
 
     func readSelection(from pasteboard: NSPasteboard) -> Bool {
         guard let receive else { return false }
         self.receive = nil
+        guard receive.ready() else { return false }
         let inputs = Self.inputs(from: pasteboard)
-        return !inputs.isEmpty && receive(inputs)
+        return receive.submit(inputs)
     }
 
     fileprivate static func accepts(_ type: NSPasteboard.PasteboardType) -> Bool {
@@ -19,29 +24,44 @@ final class ContinuityCameraImport: NSObject, ObservableObject, @preconcurrency 
     }
 
     static func inputs(from pasteboard: NSPasteboard) -> [DocumentImport.Input] {
-        (pasteboard.pasteboardItems ?? []).compactMap { item in
-            // An item can offer both a multipage PDF and a rendered image of its first page.
-            if let data = item.data(forType: .pdf), !data.isEmpty {
-                return .data(data, filename: "Camera Scan.pdf")
+        var remaining = DocumentImport.maxFileBytes
+        guard let items = pasteboard.pasteboardItems, items.count <= 100 else { return [] }
+        var captures: [DocumentImport.Input] = []
+
+        for item in items {
+            let types = item.types.filter(Self.accepts)
+            guard !types.isEmpty else { continue }
+
+            // Prefer a complete PDF over an image representation of the first page.
+            if let pdf = item.data(forType: .pdf), !pdf.isEmpty {
+                guard Int64(pdf.count) <= remaining else { return [] }
+                captures.append(.data(pdf, filename: "Camera Scan.pdf"))
+                remaining -= Int64(pdf.count)
+                continue
             }
-            if let value = item.string(forType: .fileURL), let url = URL(string: value), url.isFileURL,
-               let type = UTType(filenameExtension: url.pathExtension),
-               type.conforms(to: .pdf) || type.conforms(to: .image) {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                // Read before returning to AppKit, which owns the temporary file.
-                if let data = try? Data(contentsOf: url), !data.isEmpty {
-                    return .data(data, filename: url.lastPathComponent)
-                }
+
+            let url = item.string(forType: .fileURL).flatMap { URL(string: $0) }
+                ?? item.data(forType: .fileURL).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            if let url, url.isFileURL,
+               let file = try? DocumentImport.CameraFile(url, remaining: remaining) {
+                let name = url.pathExtension.isEmpty ? "Camera Capture" : url.lastPathComponent
+                captures.append(.camera(file, filename: name))
+                remaining -= file.byteCount
+                continue
             }
-            for representation in item.types {
+
+            let images = types.lazy.compactMap { representation -> (type: UTType, data: Data)? in
                 guard let type = UTType(representation.rawValue), type.conforms(to: .image),
-                      let filenameExtension = type.preferredFilenameExtension,
-                      let data = item.data(forType: representation), !data.isEmpty else { continue }
-                return .data(data, filename: "Camera Photo.\(filenameExtension)")
+                      let data = item.data(forType: representation), !data.isEmpty else { return nil }
+                return (type, data)
             }
-            return nil
+            guard let image = images.first, Int64(image.data.count) <= remaining else { return [] }
+            let name = image.type.preferredFilenameExtension.map { "Camera Photo.\($0)" } ?? "Camera Photo"
+            captures.append(.data(image.data, filename: name))
+            remaining -= Int64(image.data.count)
         }
+
+        return captures
     }
 
     @objc fileprivate func showHelp() {
@@ -58,7 +78,7 @@ struct ContinuityCameraButton: NSViewRepresentable {
     func makeNSView(context: Context) -> CameraButton {
         let button = CameraButton(frame: .zero)
         button.title = "Import from iPhone or iPad"
-        button.image = NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)
+        button.image = ScanDeskStyle.toolbarImage("iphone")
         button.imagePosition = .imageOnly
         button.isBordered = false
         // The workspace supplies the visible label. This native control handles focus and Continuity Camera.
@@ -95,8 +115,9 @@ struct ContinuityCameraButton: NSViewRepresentable {
         }
 
         @objc func showImportMenu() {
-            guard let window, let importer, let receive = prepare?(),
-                  window.makeFirstResponder(self) else { return }
+            guard let window, let importer, let receive = prepare?() else { return }
+            if !window.isKeyWindow { window.makeKey() }
+            guard window.makeFirstResponder(self) else { return }
             let point = convert(NSPoint(x: bounds.minX, y: isFlipped ? bounds.maxY : bounds.minY), to: nil)
             guard let event = NSEvent.mouseEvent(
                 with: .rightMouseDown, location: point, modifierFlags: [],

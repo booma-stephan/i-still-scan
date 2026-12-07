@@ -6,8 +6,8 @@ import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
-struct PageMarkup: Identifiable, Hashable, Sendable {
-    enum InkColor: String, CaseIterable, Sendable {
+struct PageMarkup: Identifiable, Codable, Hashable, Sendable {
+    enum InkColor: String, Codable, CaseIterable, Sendable {
         case black = "Black", blue = "Blue", red = "Red"
 
         var color: CGColor {
@@ -19,7 +19,7 @@ struct PageMarkup: Identifiable, Hashable, Sendable {
         }
     }
 
-    struct TextBox: Hashable, Sendable {
+    struct TextBox: Hashable, Codable, Sendable {
         var text = ""
         var size = 14.0
         var ink = InkColor.black
@@ -116,7 +116,7 @@ struct PageMarkup: Identifiable, Hashable, Sendable {
         }
     }
 
-    enum Content: Hashable, Sendable {
+    enum Content: Hashable, Codable, Sendable {
         case text(TextBox)
         case note(String)
         case signature(Signature)
@@ -145,7 +145,7 @@ struct PageMarkup: Identifiable, Hashable, Sendable {
         }
     }
 
-    let id = UUID()
+    private(set) var id = UUID()
     let basis: PageAdjustments
     var x: Double
     var y: Double

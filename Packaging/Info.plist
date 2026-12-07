@@ -3,17 +3,18 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>Scan Desk</string>
+    <key>CFBundleDisplayName</key><string>I Still Scan</string>
     <key>CFBundleExecutable</key><string>ScanDesk</string>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key><string>local.scandesk.app</string>
-    <key>CFBundleName</key><string>Scan Desk</string>
+    <key>CFBundleName</key><string>I Still Scan</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Scan Desk uses the local network to discover and connect to scanners.</string>
+    <string>I Still Scan uses the local network to discover and connect to scanners.</string>
     <key>NSBonjourServices</key>
     <array><string>_uscan._tcp</string><string>_uscans._tcp</string></array>
 </dict>

@@ -131,6 +131,7 @@ struct PDFExportSheet: View {
                 Picker("Compression", selection: $settings.compression) {
                     ForEach(PDFExport.Compression.allCases, id: \.self) { profile in Text(profile.title).tag(profile) }
                 }
+                .help("Lower image resolution makes scanned PDFs smaller. Searchable text is preserved.")
                 Toggle("Searchable PDF", isOn: $settings.searchable).toggleStyle(.checkbox)
                 if needsOCREngine {
                     Text("Configure Indra in Settings or turn off Searchable PDF to continue.")

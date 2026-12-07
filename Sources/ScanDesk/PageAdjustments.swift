@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-struct PageAdjustments: Hashable, Sendable {
+struct PageAdjustments: Hashable, Codable, Sendable {
     static let fullPage = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     var quarterTurns = 0

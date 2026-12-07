@@ -3,6 +3,7 @@ import CoreText
 import Darwin
 import Foundation
 import ImageIO
+import OSLog
 import PDFKit
 import Quartz
 import UniformTypeIdentifiers
@@ -20,15 +21,17 @@ enum PDFExport {
             }
         }
 
-        fileprivate func makeFilter() throws -> QuartzFilter? {
-            let resolution: Int
-            let quality: Double
+        private var imageSettings: (resolution: Int, quality: Double)? {
             switch self {
-            case .none: return nil
-            case .light: (resolution, quality) = (240, 0.85)
-            case .balanced: (resolution, quality) = (150, 0.70)
-            case .strong: (resolution, quality) = (110, 0.55)
+            case .none: nil
+            case .light: (240, 0.85)
+            case .balanced: (150, 0.70)
+            case .strong: (110, 0.55)
             }
+        }
+
+        fileprivate func makeFilter() throws -> QuartzFilter? {
+            guard let (resolution, quality) = imageSettings else { return nil }
 
             // Use the image settings from the system's Reduce File Size filter.
             guard let filter = QuartzFilter(properties: [
@@ -48,6 +51,31 @@ enum PDFExport {
             ]) else { throw ScanDeskError.pdfWriter }
             return filter
         }
+
+        fileprivate func downsample(_ sheet: DocumentPage.Sheet) -> DocumentPage.Sheet {
+            guard let (resolution, _) = imageSettings,
+                  case .image(let image) = sheet.visual, image.bitsPerComponent > 1 else { return sheet }
+
+            // Quartz compresses JPEGs but can leave freshly drawn images at their original resolution.
+            let pixelsPerPoint = CGFloat(resolution) / 72
+            let scale = min(sheet.originalSize.width * pixelsPerPoint / CGFloat(image.width),
+                            sheet.originalSize.height * pixelsPerPoint / CGFloat(image.height))
+            guard scale.isFinite, scale < 1 else { return sheet }
+            let width = max(1, Int((CGFloat(image.width) * scale).rounded(.down)))
+            let height = max(1, Int((CGFloat(image.height) * scale).rounded(.down)))
+            let grayscale = image.colorSpace?.model == .monochrome
+            let space = grayscale ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB()
+            let alpha = grayscale ? CGImageAlphaInfo.none : .noneSkipLast
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue) else { return sheet }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(bounds)
+            context.interpolationQuality = .high
+            context.draw(image, in: bounds)
+            guard let reduced = context.makeImage() else { return sheet }
+            return .init(size: sheet.originalSize, visual: .image(reduced), geometry: sheet.geometry)
+        }
     }
 
     enum Progress: Sendable {
@@ -64,28 +92,40 @@ enum PDFExport {
         let ocrPages: Int
         let fileSize: Int64
         var textPages: [String]? = nil
+        var recognition: Recognition? = nil
+        var keptStandard = false
     }
 
     static func write(
         pages: [DocumentPage], to destination: URL, indra: URL?,
         compression: Compression = .none, flattenMarkup: Bool = true,
         previewAt preview: URL? = nil, overwrite: Bool = true,
+        reuseOCR: Recognition? = nil, reusingPages: [DocumentPage.Version: PageRecognition] = [:],
         ocrInactivityTimeout: TimeInterval = 180, progress: (Progress) -> Void = { _ in }
     ) throws -> Result {
         try Task.checkCancellation()
         let files = FileManager.default
         let staging = files.temporaryDirectory.appendingPathComponent("scandesk-export-\(UUID().uuidString)")
-        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: staging) }
 
+        let sourceBytes = try Set(pages.map(\.file)).reduce(Int64.zero) { total, url in
+            total + Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        }
+        let estimate = min(sourceBytes, 512 * 1_024 * 1_024) + 32 * 1_024 * 1_024
+        if let free = try staging.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+           Int64(free) < estimate { throw CocoaError(.fileWriteOutOfSpace) }
+        let start = ContinuousClock.now
+        defer { Logger(subsystem: "local.scandesk.app", category: "PDF").info("Export of \(pages.count) pages took \(String(describing: start.duration(to: .now)))") }
         if let preview {
             progress(.preparingPreview)
             try render(pages: pages, recognized: [:], to: preview, flattenMarkup: flattenMarkup)
             progress(.previewReady(preview))
         }
 
-        let recognition = try indra.map {
-            try recognizeText(pages: pages, indra: $0, inactivityTimeout: ocrInactivityTimeout, progress: progress)
+        let recognition = try reuseOCR ?? indra.map {
+            try recognizeText(pages: pages, indra: $0, inactivityTimeout: ocrInactivityTimeout,
+                              reusingPages: reusingPages, progress: progress)
         }
         let recognized = recognition?.recognized ?? [:]
 
@@ -110,16 +150,32 @@ enum PDFExport {
             progress(.savingPDF)
         }
         let size = try publish(from: output, to: destination, overwrite: overwrite)
-        return Result(recognizedLines: recognizedLines, ocrPages: recognized.count, fileSize: size, textPages: recognition?.textPages)
+        return Result(recognizedLines: recognizedLines, ocrPages: recognized.count, fileSize: size, textPages: recognition?.textPages,
+                      recognition: recognition, keptStandard: compression != .none && output == standard)
     }
 
-    struct Recognition {
+    struct Recognition: Sendable {
         let recognized: [UUID: IndraOCR.PageText]
         let textPages: [String]
     }
 
+    struct PageRecognition: Sendable {
+        var embeddedText: String? = nil
+        var overlay: IndraOCR.PageText? = nil
+
+        var byteCount: Int {
+            let embeddedBytes = embeddedText?.utf8.count ?? 0
+            return overlay?.lines.reduce(embeddedBytes) { $0 + $1.text.utf8.count + 128 } ?? embeddedBytes
+        }
+    }
+
+    static let maxOCRTextBytes = 64 * 1024 * 1024
+    static let ocrBatchSize = 16
+
     static func recognizeText(
         pages: [DocumentPage], indra: URL?, inactivityTimeout: TimeInterval = 180,
+        reusingPages: [DocumentPage.Version: PageRecognition] = [:],
+        pageFinished: (UUID, PageRecognition) -> Void = { _, _ in },
         progress: (Progress) -> Void = { _ in }
     ) throws -> Recognition {
         try Task.checkCancellation()
@@ -128,62 +184,77 @@ enum PDFExport {
         try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: staging) }
         progress(.preparingOCR)
-        var existing: [UUID: String] = [:]
         let sanitized = pages.contains(where: \.hasRedactions)
-        let inputs = try ocrInputs(for: pages, in: staging, sanitized: sanitized, existingText: &existing)
-        var recognized: [UUID: IndraOCR.PageText] = [:]
-        for input in inputs { recognized[input.page] = .init(size: input.pixelSize, lines: []) }
-        if !inputs.isEmpty {
-            guard let indra else { throw ScanDeskError.indraUnavailable }
-            progress(.recognizing(completed: 0, total: inputs.count))
-            try IndraOCR.recognize(using: indra, in: staging, pageIDs: inputs.map(\.page), results: &recognized,
-                                   inactivityTimeout: inactivityTimeout) {
-                progress(.recognizing(completed: $0, total: inputs.count))
+        var results: [UUID: PageRecognition] = [:]
+        var textBytes = 0
+        func record(_ id: UUID, _ result: PageRecognition) throws {
+            textBytes += result.byteCount
+            guard textBytes <= maxOCRTextBytes else { throw ScanDeskError.invalidOCR("document text exceeds 64 MiB") }
+            results[id] = result
+            if !sanitized { pageFinished(id, result) }
+        }
+        for offset in stride(from: 0, to: pages.count, by: ocrBatchSize) {
+            let end = min(offset + ocrBatchSize, pages.count)
+            var unread: [DocumentPage] = []
+            for page in pages[offset..<end] {
+                if !sanitized, let reusable = reusingPages[page.version] {
+                    try record(page.id, reusable)
+                } else {
+                    unread.append(page)
+                }
             }
+            let inputs = try ocrInputs(for: unread, in: staging, sanitized: sanitized) { id, text in
+                try record(id, PageRecognition(embeddedText: text))
+            }
+            guard !inputs.isEmpty else { continue }
+            guard let indra else { throw ScanDeskError.indraUnavailable }
+            let alreadyRead = end - inputs.count
+            progress(.recognizing(completed: alreadyRead, total: pages.count))
+            try IndraOCR.recognize(using: indra, in: staging, inputs: inputs, inactivityTimeout: inactivityTimeout) { id, text, count in
+                try record(id, PageRecognition(overlay: text))
+                progress(.recognizing(completed: alreadyRead + count, total: pages.count))
+            }
+            for input in inputs { try files.removeItem(at: staging.appendingPathComponent("\(input.page.uuidString).png")) }
         }
         for page in pages where page.hasRedactions {
             let layout = try page.markupLayout()
             let masks = layout.redactionBounds(in: page.markup)
-            guard var text = recognized[page.id] else { continue }
+            guard var text = results[page.id]?.overlay else { continue }
             text.lines.removeAll { line in
                 let bounds = line.bounds(in: layout.pageSize, imageSize: text.size)
                 return bounds.isEmpty || !layout.pageBounds.intersects(bounds) || masks.contains { $0.intersects(bounds) }
             }
-            recognized[page.id] = text
+            results[page.id]?.overlay = text
         }
         let textPages = try pages.map { page in
-            let source = existing[page.id] ?? recognized[page.id]?.lines.map(\.text).joined(separator: "\n") ?? ""
+            let result = results[page.id]
+            let source = result?.embeddedText ?? result?.overlay?.lines.map(\.text).joined(separator: "\n") ?? ""
             let added = sanitized || page.markup.isEmpty ? [] : try page.markupLayout().visibleText(from: page.markup)
             return ([source] + added).filter { !$0.isEmpty }.joined(separator: "\n")
         }
-        return Recognition(recognized: recognized, textPages: textPages)
+        return Recognition(recognized: results.compactMapValues(\.overlay), textPages: textPages)
     }
 
     @discardableResult
     static func publish(from output: URL, to destination: URL, overwrite: Bool) throws -> Int64 {
         try Task.checkCancellation()
         let files = FileManager.default
-        let data = try Data(contentsOf: output, options: .mappedIfSafe)
+        let publish = destination.deletingLastPathComponent().appendingPathComponent(".scandesk-\(UUID().uuidString)")
+        try files.createDirectory(at: publish, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: publish) }
+        let pending = publish.appendingPathComponent("export.pdf")
+        try files.copyItem(at: output, to: pending)
+        let size = try pending.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         try Task.checkCancellation()
-        if overwrite {
-            try data.write(to: destination, options: .atomic)
-        } else {
-            let publish = destination.deletingLastPathComponent().appendingPathComponent(".scandesk-\(UUID().uuidString)")
-            try files.createDirectory(at: publish, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            defer { try? files.removeItem(at: publish) }
-            let pending = publish.appendingPathComponent("export.pdf")
-            try data.write(to: pending)
-            try Task.checkCancellation()
-            guard renamex_np(pending.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
-                if errno == EEXIST { throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: destination]) }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
+        guard renamex_np(pending.path, destination.path, overwrite ? 0 : UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: destination]) }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return Int64(data.count)
+        return Int64(size)
     }
 
     private static func ocrInputs(for pages: [DocumentPage], in directory: URL, sanitized: Bool,
-                                  existingText: inout [UUID: String]) throws -> [IndraOCR.Input] {
+                                  embeddedText: (UUID, String) throws -> Void) throws -> [IndraOCR.Input] {
         var inputs: [IndraOCR.Input] = []
         var pdfs: [URL: PDFDocument] = [:]
         for page in pages {
@@ -192,7 +263,7 @@ enum PDFExport {
                 if pdfs[page.file] == nil { pdfs[page.file] = PDFDocument(url: page.file) }
                 if let text = pdfs[page.file]?.page(at: pageNumber - 1)?.string,
                    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    existingText[page.id] = text
+                    try embeddedText(page.id, text)
                     continue
                 }
             }
@@ -223,25 +294,27 @@ enum PDFExport {
             if let filter, !filter.apply(to: context) { throw ScanDeskError.pdfWriter }
             for (index, page) in pages.enumerated() {
                 try Task.checkCancellation()
-                let sheet: DocumentPage.Sheet
-                if sanitized {
-                    let bitmap = try page.sanitizedBitmap()
-                    sheet = .init(size: bitmap.size, visual: .image(bitmap.image))
-                } else {
-                    sheet = try page.sheet()
+                try autoreleasepool {
+                    let sheet: DocumentPage.Sheet
+                    if sanitized {
+                        let bitmap = try page.sanitizedBitmap()
+                        sheet = .init(size: bitmap.size, visual: .image(bitmap.image))
+                    } else {
+                        sheet = try page.sheet()
+                    }
+                    var bounds = CGRect(origin: .zero, size: sheet.size)
+                    let box = Data(bytes: &bounds, count: MemoryLayout<CGRect>.size)
+                    context.beginPDFPage([kCGPDFContextMediaBox: box] as CFDictionary)
+                    compression.downsample(sheet).draw(in: context, bounds: bounds)
+                    if let text = recognized[page.id] { draw(text: text, in: bounds, context: context) }
+                    if !sanitized, !page.markup.isEmpty {
+                        let layout = try page.markupLayout()
+                        if flattenMarkup { layout.draw(page.markup, in: context) }
+                        let annotations = layout.annotations(from: page.markup, flatten: flattenMarkup)
+                        if !annotations.isEmpty { annotationsByPage.append((index, annotations)) }
+                    }
+                    context.endPDFPage()
                 }
-                var bounds = CGRect(origin: .zero, size: sheet.size)
-                let box = Data(bytes: &bounds, count: MemoryLayout<CGRect>.size)
-                context.beginPDFPage([kCGPDFContextMediaBox: box] as CFDictionary)
-                sheet.draw(in: context, bounds: bounds)
-                if let text = recognized[page.id] { draw(text: text, in: bounds, context: context) }
-                if !sanitized, !page.markup.isEmpty {
-                    let layout = try page.markupLayout()
-                    if flattenMarkup { layout.draw(page.markup, in: context) }
-                    let annotations = layout.annotations(from: page.markup, flatten: flattenMarkup)
-                    if !annotations.isEmpty { annotationsByPage.append((index, annotations)) }
-                }
-                context.endPDFPage()
             }
         }
         guard !annotationsByPage.isEmpty else { return }
@@ -288,17 +361,19 @@ enum PDFExport {
 }
 
 enum IndraOCR {
+    static let bundledModelVersion = "1.2.0"
+
     struct Input {
         let page: UUID
         let pixelSize: CGSize
     }
 
-    struct PageText {
+    struct PageText: Sendable {
         let size: CGSize
         var lines: [Line]
     }
 
-    struct Line: Decodable {
+    struct Line: Decodable, Sendable {
         let text: String
         let box: [Double]
 
@@ -320,63 +395,101 @@ enum IndraOCR {
         let lines: [Line]
     }
 
-    static func executable(configuredPath: String) -> URL? {
-        if configuredPath.isEmpty { return defaultExecutable }
-        return FileManager.default.isExecutableFile(atPath: configuredPath) ? URL(fileURLWithPath: configuredPath) : nil
+    private static let bundledContents = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/Helpers/IndraOCR.app/Contents", isDirectory: true)
+
+    static var bundledLicense: URL? {
+        let url = bundledContents.appendingPathComponent("Resources/Indra-Model-License.txt")
+        return FileManager.default.isReadableFile(atPath: url.path) ? url : nil
     }
 
-    private static var defaultExecutable: URL? {
-        if let path = ProcessInfo.processInfo.environment["SCAN_DESK_INDRA"],
-           FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+    static var bundledExecutable: URL? {
+        let url = bundledContents.appendingPathComponent("MacOS/python3.13")
+        return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+    }
+
+    static func executable(configuredPath: String, acceptedBundledLicense: Bool) -> URL? {
+        if !configuredPath.isEmpty {
+            let configured = URL(fileURLWithPath: configuredPath).resolvingSymlinksInPath()
+            if configured == bundledExecutable?.resolvingSymlinksInPath() {
+                return acceptedBundledLicense && bundledLicense != nil ? bundledExecutable : nil
+            }
+            return FileManager.default.isExecutableFile(atPath: configured.path) ? configured : nil
+        }
+        if let bundledExecutable {
+            return acceptedBundledLicense && bundledLicense != nil ? bundledExecutable : nil
+        }
         let local = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("indra/bin/indra-ocr")
         return FileManager.default.isExecutableFile(atPath: local.path) ? local : nil
     }
 
     static func recognize(
-        using executable: URL, in staging: URL, pageIDs: [UUID], results: inout [UUID: PageText],
-        inactivityTimeout: TimeInterval = 180, pageFinished: (Int) -> Void
+        using executable: URL, in staging: URL, inputs: [Input],
+        inactivityTimeout: TimeInterval = 180, pageFinished: (UUID, PageText, Int) throws -> Void
     ) throws {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw ScanDeskError.indraUnavailable
         }
-        let stderr = staging.appendingPathComponent("indra.log")
-        try Data().write(to: stderr)
+        let diagnostics = Pipe()
         let output = Pipe()
-        let log = try FileHandle(forWritingTo: stderr)
         let reader = output.fileHandleForReading
-        defer { try? reader.close(); try? log.close() }
+        defer { try? reader.close(); try? diagnostics.fileHandleForReading.close() }
 
         let process = Process()
         process.executableURL = executable
         process.currentDirectoryURL = staging
-        process.arguments = ["--format", "json", "--mode", "ocr", "--no-math", "--keep-furniture", "--cores", "1"]
-        process.arguments?.append(contentsOf: pageIDs.map { "\($0.uuidString).png" })
-        var environment = ProcessInfo.processInfo.environment
+        let arguments = ["--format", "json", "--mode", "ocr", "--no-math", "--keep-furniture", "--cores", "1"]
+            + inputs.map { "\($0.page.uuidString).png" }
+        let usesBundledEngine = executable.standardizedFileURL == bundledExecutable?.standardizedFileURL
+        let bundledModels = bundledContents.appendingPathComponent("Resources/Models", isDirectory: true)
+        process.arguments = usesBundledEngine
+            ? ["-IBu", "-c", "from indra_ocr.cli import main; raise SystemExit(main())", "--model-dir", bundledModels.path] + arguments
+            : arguments
+        var environment = ProcessInfo.processInfo.environment.filter { ["HOME", "LANG", "LC_ALL", "HF_HOME"].contains($0.key) }
+        environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        environment["TMPDIR"] = staging.path
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["TRANSFORMERS_OFFLINE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
         environment["PYTHONUNBUFFERED"] = "1"
         let runtime = executable.deletingLastPathComponent().deletingLastPathComponent()
         let localCache = runtime.deletingLastPathComponent().appendingPathComponent("indra-models", isDirectory: true)
         if runtime.lastPathComponent == "indra", environment["HF_HOME"] == nil {
             environment["HF_HOME"] = localCache.path
+            let snapshot = localCache.appendingPathComponent("hub/models--datalab-to--indra-ocr/snapshots/a04fa100e778192aa54d040a983983c6d3ee4ce5")
+            if FileManager.default.fileExists(atPath: snapshot.path) { environment["INDRA_OCR_MODEL_DIR"] = snapshot.path }
         }
+        let modelCache = usesBundledEngine ? bundledModels : environment["HF_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface")
+        OCRProcessPolicy.configure(process, executable: executable, staging: staging, modelCache: modelCache, bundledRuntime: usesBundledEngine ? bundledContents : nil)
         process.environment = environment
         process.standardOutput = output
-        process.standardError = log
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = diagnostics
         try Task.checkCancellation()
         try process.run()
         // A cancelled or timed-out export must not leave the OCR process running.
         defer {
             if process.isRunning {
-                process.terminate()
+                let pid = process.processIdentifier
+                let ownsGroup = getpgid(pid) == pid
+                if ownsGroup { kill(-pid, SIGTERM) } else { process.terminate() }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(1))
                 while process.isRunning, ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.02) }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                if ownsGroup { kill(-pid, SIGKILL) } else if process.isRunning { kill(pid, SIGKILL) }
             }
             process.waitUntilExit()
         }
         try? output.fileHandleForWriting.close()
+        try? diagnostics.fileHandleForWriting.close()
+        let stderrFD = diagnostics.fileHandleForReading.fileDescriptor
+        guard fcntl(stderrFD, F_SETFL, O_NONBLOCK) != -1 else { throw POSIXError(.EIO) }
+        var errorTail = Data()
+        var stderrEOF = false
         let descriptor = reader.fileDescriptor
         guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1 else { throw POSIXError(.EIO) }
+        let sizes = Dictionary(uniqueKeysWithValues: inputs.map { ($0.page, $0.pixelSize) })
         var seen = Set<UUID>()
         let decoder = JSONDecoder()
         var parsingError: Error?
@@ -387,13 +500,12 @@ enum IndraOCR {
                 let response = try decoder.decode(Response.self, from: row)
                 let name = URL(fileURLWithPath: response.file).deletingPathExtension().lastPathComponent
                 guard response.page == 0, response.source == "ocr",
-                      let id = UUID(uuidString: name), results[id] != nil, seen.insert(id).inserted,
+                      let id = UUID(uuidString: name), let size = sizes[id], seen.insert(id).inserted,
                       response.lines.allSatisfy(\.hasValidBox) else {
                     throw ScanDeskError.invalidOCR(response.file)
                 }
-                results[id]?.lines = response.lines
                 lastProgress = .now
-                pageFinished(seen.count)
+                try pageFinished(id, PageText(size: size, lines: response.lines), seen.count)
             } catch {
                 parsingError = error
             }
@@ -402,18 +514,29 @@ enum IndraOCR {
         var buffer = Data()
         var bytes = [UInt8](repeating: 0, count: 16_384)
         var reachedEOF = false
-        while !reachedEOF || process.isRunning {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1800))
+        var totalOutput = 0
+        while !reachedEOF || !stderrEOF || process.isRunning {
+            guard ContinuousClock.now < deadline else { throw ScanDeskError.indraFailed("OCR exceeded the batch time limit.") }
             try Task.checkCancellation()
             if lastProgress.duration(to: .now) >= .seconds(inactivityTimeout) {
                 throw ScanDeskError.indraFailed("No page finished within \(Int(inactivityTimeout)) seconds. Try exporting again.")
             }
-            var descriptorEvent = pollfd(fd: reachedEOF ? -1 : descriptor, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptorEvent, 1, 100)
+            var events = [pollfd(fd: reachedEOF ? -1 : descriptor, events: Int16(POLLIN), revents: 0),
+                          pollfd(fd: stderrEOF ? -1 : stderrFD, events: Int16(POLLIN), revents: 0)]
+            let ready = poll(&events, 2, 100)
             if ready == -1 {
                 if errno == EINTR { continue }
                 throw POSIXError(.EIO)
             }
-            guard ready > 0 else { continue }
+            if events[1].revents != 0 {
+                let n = Darwin.read(stderrFD, &bytes, bytes.count)
+                if n > 0 {
+                    errorTail.append(contentsOf: bytes.prefix(n))
+                    errorTail = errorTail.suffix(4096)
+                } else if n == 0 { stderrEOF = true }
+            }
+            guard events[0].revents != 0 else { continue }
             let count = Darwin.read(descriptor, &bytes, bytes.count)
             if count == -1 {
                 if errno == EAGAIN || errno == EINTR { continue }
@@ -424,6 +547,8 @@ enum IndraOCR {
                 consume(buffer)
                 buffer.removeAll()
             } else {
+                totalOutput += count
+                guard totalOutput <= 32 * 1024 * 1024 else { throw ScanDeskError.invalidOCR("oversized batch") }
                 buffer.append(contentsOf: bytes.prefix(count))
             }
             while let newline = buffer.firstIndex(of: 0x0A) {
@@ -438,11 +563,11 @@ enum IndraOCR {
         try Task.checkCancellation()
 
         guard process.terminationStatus == 0 else {
-            let message = (try? String(contentsOf: stderr, encoding: .utf8))?
+            let message = String(decoding: errorTail, as: UTF8.self)
                 .split(whereSeparator: \.isNewline).last.map { String($0.prefix(350)) }
             throw ScanDeskError.indraFailed(message ?? "Exit code \(process.terminationStatus).")
         }
         if let parsingError { throw parsingError }
-        guard seen.count == results.count else { throw ScanDeskError.invalidOCR("one or more pages") }
+        guard seen.count == inputs.count else { throw ScanDeskError.invalidOCR("one or more pages") }
     }
 }

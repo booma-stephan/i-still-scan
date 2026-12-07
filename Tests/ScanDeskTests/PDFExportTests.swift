@@ -7,6 +7,30 @@ import XCTest
 @testable import ScanDesk
 
 final class PDFExportTests: XCTestCase {
+    func testOCRSpansBatchesAndRetainsDocumentOrder() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installIndraScript(Self.indraResponse(text: "BATCH TEXT"))
+        let pages = try (1...19).map { try fixture.makeImage(width: 320 + $0, height: 240, textured: false) }
+        var counts: [Int] = []
+        let result = try PDFExport.write(pages: pages, to: fixture.destination, indra: fixture.executable) { progress in
+            if case let .recognizing(completed, total) = progress {
+                XCTAssertEqual(total, 19)
+                counts.append(completed)
+            }
+        }
+        XCTAssertEqual(result.ocrPages, 19)
+        XCTAssertEqual(counts.last, 19)
+        XCTAssertEqual(counts, counts.sorted())
+        let output = try XCTUnwrap(PDFDocument(url: fixture.destination))
+        XCTAssertEqual(output.pageCount, 19)
+        for index in pages.indices {
+            let page = try XCTUnwrap(output.page(at: index))
+            XCTAssertTrue(page.string?.contains("BATCH TEXT") == true)
+            XCTAssertEqual(page.bounds(for: .mediaBox).width, try pages[index].sheet().size.width, accuracy: 0.01)
+        }
+    }
+
     func testOCRInactivityTimeoutRestartsAfterEachCompletedPage() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -30,6 +54,7 @@ final class PDFExportTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let receipt = fixture.directory.appendingPathComponent("first-page-received")
+        _ = OCRProcessPolicy.instrumentationFiles.withLock { $0.insert(receipt) }
         try fixture.installIndraScript("""
         first=yes
         for file in "$@"; do
@@ -107,6 +132,12 @@ final class PDFExportTests: XCTestCase {
         try fixture.installIndraScript(Self.indraResponse(text: "NEW OCR TEXT"))
 
         var sizes: [Int64] = []
+        let expectedRasterLimits: [PDFExport.Compression: CGSize] = [
+            .none: CGSize(width: 1_800, height: 2_400),
+            .light: CGSize(width: 1_440, height: 1_920),
+            .balanced: CGSize(width: 900, height: 1_200),
+            .strong: CGSize(width: 660, height: 880)
+        ]
         for compression in PDFExport.Compression.allCases {
             let result = try PDFExport.write(
                 pages: imported + [scan], to: fixture.destination, indra: fixture.executable,
@@ -124,20 +155,47 @@ final class PDFExportTests: XCTestCase {
                 XCTAssertEqual(page.string?.trimmingCharacters(in: .whitespacesAndNewlines), text)
                 XCTAssertEqual(page.bounds(for: .mediaBox).size, CGSize(width: 432, height: 576))
             }
+            let scanPage = try XCTUnwrap(pdf.page(at: 1)?.pageRef)
+            let raster = try rasterDimensions(in: scanPage)
+            let limit = try XCTUnwrap(expectedRasterLimits[compression])
+            XCTAssertLessThanOrEqual(raster.width, limit.width)
+            XCTAssertLessThanOrEqual(raster.height, limit.height)
         }
         XCTAssertTrue(zip(sizes, sizes.dropFirst()).allSatisfy { $0 > $1 }, "\(sizes)")
+    }
+
+    private func rasterDimensions(in page: CGPDFPage) throws -> CGSize {
+        let dictionary = try XCTUnwrap(page.dictionary)
+        var resources: CGPDFDictionaryRef?
+        var objects: CGPDFDictionaryRef?
+        XCTAssertTrue(CGPDFDictionaryGetDictionary(dictionary, "Resources", &resources))
+        XCTAssertTrue(CGPDFDictionaryGetDictionary(try XCTUnwrap(resources), "XObject", &objects))
+        var size: CGSize?
+        CGPDFDictionaryApplyBlock(try XCTUnwrap(objects), { _, object, _ in
+            var stream: CGPDFStreamRef?
+            guard CGPDFObjectGetValue(object, .stream, &stream), let stream,
+                  let image = CGPDFStreamGetDictionary(stream) else { return true }
+            var width = 0
+            var height = 0
+            guard CGPDFDictionaryGetInteger(image, "Width", &width),
+                  CGPDFDictionaryGetInteger(image, "Height", &height) else { return true }
+            size = CGSize(width: width, height: height)
+            return false
+        }, nil)
+        return try XCTUnwrap(size)
     }
 
     func testCompressionKeepsASmallerStandardExport() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let blank = try fixture.makeImage(width: 600, height: 800, textured: false)
+        let blank = try fixture.makeImage(width: 600, height: 800, textured: false, dpi: 72)
         let standard = try PDFExport.write(pages: [blank], to: fixture.destination, indra: nil)
 
         let compressed = try PDFExport.write(
             pages: [blank], to: fixture.destination, indra: nil, compression: .strong
         )
         XCTAssertEqual(compressed.fileSize, standard.fileSize)
+        XCTAssertTrue(compressed.keptStandard)
         XCTAssertEqual(PDFDocument(url: fixture.destination)?.pageCount, 1)
     }
 
@@ -182,7 +240,7 @@ final class PDFExportTests: XCTestCase {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         }
 
-        func makeImage(width: Int, height: Int, textured: Bool) throws -> DocumentPage {
+        func makeImage(width: Int, height: Int, textured: Bool, dpi: Int = 300) throws -> DocumentPage {
             var pixels = Data(repeating: 255, count: width * height)
             if textured {
                 var seed: UInt32 = 1
@@ -197,15 +255,20 @@ final class PDFExportTests: XCTestCase {
                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [], provider: provider,
                 decode: nil, shouldInterpolate: true, intent: .defaultIntent
             ))
-            let url = directory.appendingPathComponent("Scan.png")
+            let url = directory.appendingPathComponent(UUID().uuidString + ".png")
             let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(
                 url as CFURL, UTType.png.identifier as CFString, 1, nil
             ))
             CGImageDestinationAddImage(writer, image, nil)
             XCTAssertTrue(CGImageDestinationFinalize(writer))
-            return try XCTUnwrap(DocumentPage.pages(at: url, name: "Scan", scannerDPI: 300).first)
+            return try XCTUnwrap(DocumentPage.pages(at: url, name: "Scan", scannerDPI: dpi).first)
         }
 
-        func remove() { try? FileManager.default.removeItem(at: directory) }
+        func remove() {
+            OCRProcessPolicy.instrumentationFiles.withLock { signals in
+                signals = signals.filter { $0.deletingLastPathComponent() != directory }
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 }

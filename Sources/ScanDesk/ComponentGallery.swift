@@ -106,7 +106,7 @@ struct ComponentGallery: View {
             }
             Divider()
             specimen("Typography") {
-                Text("Scan Desk").font(ScanDeskStyle.title)
+                Text("I Still Scan").font(ScanDeskStyle.title)
                 Text("Scanner").font(ScanDeskStyle.heading)
                 Text("Page 2 of 6").font(ScanDeskStyle.metadata.monospacedDigit()).foregroundStyle(.secondary)
             }

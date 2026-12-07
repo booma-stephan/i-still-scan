@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 public enum ScanCommand: String, Codable, Sendable {
     case status
@@ -32,6 +33,7 @@ public struct ScanRequest: Codable, Sendable {
     public var page: Int?
     public var offset: Int?
     public var redactionTargets: [RedactionTarget]?
+    public var pairingToken: String?
     public var client: MCPClientIdentity?
 
     public init(command: ScanCommand, jobID: UUID? = nil, filename: String? = nil, searchable: Bool? = nil, compression: String? = nil, flattenMarkup: Bool? = nil, page: Int? = nil, offset: Int? = nil) {
@@ -68,7 +70,10 @@ public struct MCPSessionUpdate: Codable, Sendable {
     public let sessionEvent: Event
     public let client: MCPClientIdentity
 
-    public init(_ event: Event, client: MCPClientIdentity) {
+    public let pairingToken: String?
+
+    public init(_ event: Event, client: MCPClientIdentity, pairingToken: String? = nil) {
+        self.pairingToken = pairingToken
         sessionEvent = event
         self.client = client
     }
@@ -106,9 +111,9 @@ public struct ScanStatus: Codable, Sendable {
     public let exporting: Bool
     public let exportFolderConfigured: Bool
     public let ocrAvailable: Bool
-    public let scanJob: ScanJob?
-    public let exportJob: ScanJob?
-    public let ocrJob: ScanJob?
+    public var scanJob: ScanJob?
+    public var exportJob: ScanJob?
+    public var ocrJob: ScanJob?
 
     public init(scanners: [String], selectedScanner: String?, scannerStatus: String, scannerBusy: Bool,
                 paperSource: String, requestedDPI: Int,
@@ -212,11 +217,11 @@ public enum BridgeSocket {
         }
         if connected == -1 {
             if errno == ENOENT || errno == ECONNREFUSED {
-                return ScanReply(error: "Open Scan Desk and enable Local MCP in the MCP panel, then retry.")
+                return ScanReply(error: "Open I Still Scan, turn on Agent Connections in Agents → Setup, then retry.")
             }
             throw posixError()
         }
-        try verifyPeer(descriptor)
+        try verifyPeer(descriptor, sibling: "ScanDesk")
         try write(request, to: descriptor)
         return try read(ScanReply.self, from: descriptor)
     }
@@ -249,21 +254,45 @@ public enum BridgeSocket {
         }
     }
 
-    public static func verifyPeer(_ descriptor: Int32) throws {
+    public static func verifyPeer(_ descriptor: Int32, sibling: String) throws {
         var user: uid_t = 0
         var group: gid_t = 0
         guard getpeereid(descriptor, &user, &group) == 0, user == geteuid() else {
             throw POSIXError(.EACCES)
         }
+        // A bearer credential must only be sent to the running copy of our paired executable.
+        var token = audit_token_t()
+        var size = socklen_t(MemoryLayout.size(ofValue: token))
+        var peer: SecCode?
+        var expected: SecStaticCode?
+        var actual: SecStaticCode?
+        guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+              size == MemoryLayout.size(ofValue: token),
+              let executable = Bundle.main.executableURL else { throw POSIXError(.EACCES) }
+        let attributes = [kSecGuestAttributeAudit as String: Data(bytes: &token, count: Int(size))] as CFDictionary
+        let expectedURL = executable.deletingLastPathComponent().appendingPathComponent(sibling)
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &peer) == errSecSuccess, let peer,
+              SecCodeCheckValidity(peer, [], nil) == errSecSuccess,
+              SecCodeCopyStaticCode(peer, [], &actual) == errSecSuccess, let actual,
+              SecStaticCodeCreateWithPath(expectedURL as CFURL, [], &expected) == errSecSuccess, let expected,
+              let expectedHash = signingHash(expected), expectedHash == signingHash(actual) else { throw POSIXError(.EACCES) }
         try configure(descriptor)
+    }
+
+    private static func signingHash(_ code: SecStaticCode) -> Data? {
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess else { return nil }
+        return (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
     }
 
     public static func read<Message: Decodable>(_ type: Message.Type, from descriptor: Int32) throws -> Message {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while data.count < maximumMessageBytes {
-            let count = Darwin.read(descriptor, &buffer, buffer.count)
-            if count == -1 && errno == EINTR { continue }
+            try waitForIO(descriptor, events: Int16(POLLIN), until: deadline)
+            let count = recv(descriptor, &buffer, buffer.count, MSG_DONTWAIT)
+            if count == -1 && (errno == EINTR || errno == EAGAIN) { continue }
             guard count > 0 else { throw count == 0 ? POSIXError(.EPIPE) : posixError() }
             let chunk = buffer.prefix(count)
             if let end = chunk.firstIndex(of: 10), data.count + end < maximumMessageBytes {
@@ -281,13 +310,28 @@ public enum BridgeSocket {
         data.append(10)
         try data.withUnsafeBytes { bytes in
             guard let start = bytes.baseAddress else { return }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
             var offset = 0
             while offset < bytes.count {
-                let count = Darwin.write(descriptor, start.advanced(by: offset), bytes.count - offset)
-                if count == -1 && errno == EINTR { continue }
+                try waitForIO(descriptor, events: Int16(POLLOUT), until: deadline)
+                let count = Darwin.send(descriptor, start.advanced(by: offset), bytes.count - offset, MSG_DONTWAIT)
+                if count == -1 && (errno == EINTR || errno == EAGAIN) { continue }
                 guard count > 0 else { throw count == 0 ? POSIXError(.EPIPE) : posixError() }
                 offset += count
             }
+        }
+    }
+
+    private static func waitForIO(_ fd: Int32, events: Int16, until deadline: ContinuousClock.Instant) throws {
+        while true {
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let millis = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+            guard millis > 0 else { throw POSIXError(.ETIMEDOUT) }
+            var event = pollfd(fd: fd, events: events, revents: 0)
+            let ready = poll(&event, 1, Int32(clamping: millis))
+            if ready > 0 { return }
+            if ready == 0 { throw POSIXError(.ETIMEDOUT) }
+            if errno != EINTR { throw posixError() }
         }
     }
 

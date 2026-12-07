@@ -9,7 +9,7 @@ Use a Mac with Xcode 27 and its command-line tools. The app builds with Swift Pa
 ```sh
 swift test
 ./scripts/build-app.sh --debug
-open ".build/Scan Desk Debug.app"
+open ".build/I Still Scan Debug.app"
 ```
 
 The debug app has a **Window → Component Gallery** with sample pages for checking the interface. Indra OCR is optional for building and running the test suite. For OCR development, see the [local setup](docs/usage.md#run-on-your-mac).

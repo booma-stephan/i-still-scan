@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreTransferable
 import Darwin
 import Foundation
+import ImageIO
 import PDFKit
 import ScanDeskBridge
 import UniformTypeIdentifiers
@@ -77,16 +78,149 @@ final class DocumentWorkflowTests: XCTestCase {
         XCTAssertEqual(inputs.count, 3)
 
         let document = ScanDocument()
+        try fixture.installOCR()
+        document.setBackgroundOCREngine(fixture.executable)
         let receive = try XCTUnwrap(document.prepareCameraImport())
         XCTAssertTrue(receive(inputs))
         try await waitUntil { document.pages.count == 5 }
         XCTAssertEqual(document.pages.map { $0.file.pathExtension }, ["pdf", "pdf", "tiff", "pdf", "pdf"])
         XCTAssertNil(document.errorMessage)
+        try await waitUntil { document.recognizingPageIDs.isEmpty }
+        let cameraPDF = await document.prepareSharedPDF(searchable: true, indra: fixture.executable)
+        let output = try XCTUnwrap(PDFDocument(url: XCTUnwrap(cameraPDF)))
+        XCTAssertEqual(output.pageCount, 5)
+        XCTAssertTrue(output.page(at: 2)?.string?.contains("CACHED TEXT") == true, "The camera photo should also be searchable.")
+        XCTAssertEqual(try fixture.invocationCount(), 1)
 
         let previousDocument = try XCTUnwrap(document.prepareCameraImport())
         document.newDocument()
         XCTAssertFalse(previousDocument(inputs))
         XCTAssertTrue(document.pages.isEmpty)
+    }
+
+    @MainActor
+    func testImportedPDFRecognizesEachPageAndSaveReusesInFlightRecognition() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installOCR(pauseAfterFirstPage: true)
+        let document = ScanDocument()
+        document.setBackgroundOCREngine(fixture.executable)
+        await document.importFiles([fixture.input])
+        let ids = document.pages.map(\.id)
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(document.recognizingPageIDs, Set(ids))
+        try await waitUntil { document.recognizingPageIDs == [ids[1]] }
+
+        let plainPDF = await document.prepareSharedPDF(searchable: false, indra: fixture.executable)
+        let plain = try XCTUnwrap(PDFDocument(url: XCTUnwrap(plainPDF)))
+        XCTAssertFalse(plain.string?.contains("CACHED TEXT") == true)
+        XCTAssertEqual(document.recognizingPageIDs, [ids[1]])
+
+        document.moveSelection(by: 1)
+        XCTAssertEqual(document.pages.map(\.id), [ids[1], ids[0]])
+        let save = Task { await document.prepareSharedPDF(searchable: true, indra: fixture.executable) }
+        try await waitUntil { document.exporting }
+        XCTAssertEqual(try fixture.invocationCount(), 1)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(try fixture.invocationCount(), 1)
+        try Data().write(to: fixture.resumeOCR)
+        let savedPDF = await save.value
+        let output = try XCTUnwrap(PDFDocument(url: XCTUnwrap(savedPDF)))
+        XCTAssertTrue(output.page(at: 0)?.string?.contains("CACHED TEXT 2") == true)
+        XCTAssertTrue(output.page(at: 1)?.string?.contains("CACHED TEXT 1") == true)
+        XCTAssertEqual(try fixture.invocationCount(), 1)
+        XCTAssertTrue(document.recognizingPageIDs.isEmpty)
+    }
+
+    @MainActor
+    func testScannerRecognizesPagesDuringThePassAndReplacesGrowingTIFFResults() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installOCR(pauseAfterFirstPage: true)
+        let first = try fixture.scanImage(frames: 1)
+        let grown = try fixture.scanImage(frames: 2)
+        let document = ScanDocument()
+        document.setBackgroundOCREngine(fixture.executable)
+        XCTAssertTrue(document.startScan(automaticDuplex: false, acquire: { _, _ in true }))
+
+        document.addScan(first, dpi: 300)
+        let original = try XCTUnwrap(document.pages.first)
+        XCTAssertEqual(document.recognizingPageIDs, [original.id])
+        try await waitUntil { document.recognizingPageIDs.isEmpty }
+        XCTAssertEqual(try fixture.invocationCount(), 1, "The first page should finish OCR during the scan pass.")
+
+        document.addScan(grown, replacing: original.file, dpi: 300)
+        let currentIDs = Set(document.pages.map(\.id))
+        XCTAssertEqual(currentIDs.count, 2)
+        XCTAssertFalse(currentIDs.contains(original.id))
+        XCTAssertEqual(document.recognizingPageIDs, currentIDs)
+        document.finishScan(.cancelled, scannerStatus: "Cancelled after receiving pages.")
+
+        try Data().write(to: fixture.resumeOCR)
+        let savedPDF = await document.prepareSharedPDF(searchable: true, indra: fixture.executable)
+        let output = try XCTUnwrap(PDFDocument(url: XCTUnwrap(savedPDF)))
+        XCTAssertEqual(output.pageCount, 2)
+        XCTAssertTrue(output.page(at: 0)?.string?.contains("CACHED TEXT 1") == true)
+        XCTAssertTrue(output.page(at: 1)?.string?.contains("CACHED TEXT 2") == true)
+        XCTAssertEqual(try fixture.invocationCount(), 2, "Save should reuse the replacement scan's recognition.")
+        XCTAssertTrue(document.recognizingPageIDs.isEmpty)
+    }
+
+    @MainActor
+    func testCancellingSaveLeavesBackgroundOCRRunningAndClearingStopsIt() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installStalledOCR()
+        let document = ScanDocument()
+        document.setBackgroundOCREngine(fixture.executable)
+        await document.importFiles([fixture.input])
+        try await waitUntil { FileManager.default.fileExists(atPath: fixture.pid.path) }
+        let pid = try fixture.processID()
+        let save = Task { await document.prepareSharedPDF(searchable: true, indra: fixture.executable) }
+        try await waitUntil { document.exporting }
+        document.cancelPDF()
+        let result = await save.value
+        XCTAssertNil(result)
+        XCTAssertEqual(document.recognizingPageIDs.count, 2)
+        XCTAssertEqual(kill(pid, 0), 0)
+        document.newDocument()
+        XCTAssertTrue(document.recognizingPageIDs.isEmpty)
+        try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
+    }
+
+    @MainActor
+    func testCameraCaptureWaitsForExportSetupAndRevealsItsPages() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let document = ScanDocument()
+        await document.importFiles([fixture.input])
+        let existing = document.pages.map(\.id)
+        document.selectPages(Set(existing), primary: existing.first)
+        let receive = try XCTUnwrap(document.prepareCameraImport())
+        _ = try XCTUnwrap(document.beginExportSetup(searchable: false))
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let metadata = NSPasteboardItem()
+        XCTAssertTrue(metadata.setString("Capture metadata", forType: .string))
+        let file = NSPasteboardItem()
+        let extensionless = fixture.directory.appendingPathComponent("CameraCapture")
+        try FileManager.default.copyItem(at: fixture.input, to: extensionless)
+        XCTAssertTrue(file.setString(extensionless.absoluteString, forType: .fileURL))
+        XCTAssertTrue(pasteboard.writeObjects([metadata, file]))
+        let inputs = ContinuityCameraImport.inputs(from: pasteboard)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertTrue(receive(inputs))
+        try FileManager.default.removeItem(at: extensionless)
+        XCTAssertTrue(document.hasPendingCameraImport)
+        XCTAssertEqual(document.pages.map(\.id), existing)
+
+        document.endExportSetup()
+        try await waitUntil { document.pages.count == existing.count * 2 && !document.importing }
+        XCTAssertFalse(document.hasPendingCameraImport)
+        XCTAssertEqual(document.selection, document.pages[existing.count].id)
+        XCTAssertEqual(document.message, "Added \(existing.count) pages from iPhone or iPad.")
+        XCTAssertNil(document.errorMessage)
     }
 
     @MainActor
@@ -172,15 +306,15 @@ final class DocumentWorkflowTests: XCTestCase {
 
         UserDefaults.standard.set("strong", forKey: preference)
         _ = await document.prepareSharedPDF(searchable: true, indra: fixture.executable)
-        XCTAssertEqual(try fixture.invocationCount(), 2)
+        XCTAssertEqual(try fixture.invocationCount(), 1)
         let otherEngine = fixture.directory.appendingPathComponent("other-indra")
         try FileManager.default.copyItem(at: fixture.executable, to: otherEngine)
         _ = await document.prepareSharedPDF(searchable: true, indra: otherEngine)
-        XCTAssertEqual(try fixture.invocationCount(), 3)
+        XCTAssertEqual(try fixture.invocationCount(), 2)
         document.selection = document.pages[1].id
         document.moveSelection(by: -1)
         _ = await document.prepareSharedPDF(searchable: true, indra: otherEngine)
-        XCTAssertEqual(try fixture.invocationCount(), 4)
+        XCTAssertEqual(try fixture.invocationCount(), 3)
         let plainResult = await document.prepareSharedPDF(searchable: false, indra: otherEngine)
         let plain = try XCTUnwrap(plainResult)
         XCTAssertFalse(PDFDocument(url: plain)?.string?.contains("CACHED TEXT") == true)
@@ -363,6 +497,7 @@ final class DocumentWorkflowTests: XCTestCase {
         var executable: URL { directory.appendingPathComponent("indra-ocr") }
         var invocations: URL { directory.appendingPathComponent("invocations") }
         var pid: URL { directory.appendingPathComponent("pid") }
+        var resumeOCR: URL { directory.appendingPathComponent("resume-ocr") }
 
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("scandesk-regression-\(UUID())")
@@ -377,12 +512,37 @@ final class DocumentWorkflowTests: XCTestCase {
             context.closePDF()
         }
 
-        func installOCR() throws {
+        func scanImage(frames: Int) throws -> URL {
+            let url = directory.appendingPathComponent("scan-\(frames).tiff")
+            let page = try XCTUnwrap(DocumentPage.pages(at: input, name: "Fixture").first)
+            let image = try page.render(maxPixels: 100)
+            let file = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, frames, nil))
+            for _ in 0..<frames { CGImageDestinationAddImage(file, image, nil) }
+            XCTAssertTrue(CGImageDestinationFinalize(file))
+            return url
+        }
+
+        func installOCR(pauseAfterFirstPage: Bool = false) throws {
+            let pause = pauseAfterFirstPage ? """
+                if [ "$page" -eq 1 ]; then
+                    tries=0
+                    while [ ! -f '\(resumeOCR.path)' ] && [ "$tries" -lt 100 ]; do
+                        tries=$((tries + 1))
+                        sleep 0.05
+                    done
+                    [ -f '\(resumeOCR.path)' ] || exit 9
+                fi
+                """ : ""
             try script("""
             echo run >> '\(invocations.path)'
+            page=0
             for file in "$@"; do
                 case "$file" in
-                    *.png) printf '{"file":"%s","page":0,"source":"ocr","lines":[{"text":"CACHED TEXT","box":[1,1,80,20]}]}\n' "$file" ;;
+                    *.png)
+                        page=$((page + 1))
+                        printf '{"file":"%s","page":0,"source":"ocr","lines":[{"text":"CACHED TEXT %s","box":[1,1,80,20]}]}\n' "$file" "$page"
+                        \(pause)
+                        ;;
                 esac
             done
             """)
@@ -402,12 +562,18 @@ final class DocumentWorkflowTests: XCTestCase {
         }
 
         func script(_ body: String) throws {
+            OCRProcessPolicy.instrumentationFiles.withLock { $0.formUnion([invocations, pid, resumeOCR]) }
             try ("#!/bin/sh\n" + body + "\n").write(to: executable, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         }
 
         func invocationCount() throws -> Int { try String(contentsOf: invocations, encoding: .utf8).split(separator: "\n").count }
         func processID() throws -> pid_t { try XCTUnwrap(Int32(String(contentsOf: pid, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))) }
-        func remove() { try? FileManager.default.removeItem(at: directory) }
+        func remove() {
+            OCRProcessPolicy.instrumentationFiles.withLock { signals in
+                signals = signals.filter { $0.deletingLastPathComponent() != directory }
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 }

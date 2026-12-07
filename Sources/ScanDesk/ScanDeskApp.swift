@@ -6,35 +6,48 @@ import UniformTypeIdentifiers
 
 @main
 struct ScanDeskApp: App {
+    @NSApplicationDelegateAdaptor(WorkspaceDelegate.self) private var appDelegate
     @StateObject private var scanner = ScannerController()
-    @StateObject private var document = ScanDocument()
+    @StateObject private var document = ScanDocument(recoveryDirectory: URL.applicationSupportDirectory
+        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.scandesk.app")
+        .appendingPathComponent("Current Draft"))
     @StateObject private var localMCP = LocalMCP()
     @StateObject private var signatures = SavedSignatureStore()
     @AppStorage("indraExecutablePath") private var indraPath = ""
+    @AppStorage("acceptedIndraModelVersion") private var acceptedIndraModelVersion = ""
     @AppStorage("localMCPEnabled") private var localMCPEnabled = false
     @AppStorage("mcpExportFolder") private var mcpExportFolder = ""
+    @State private var showIndraWelcome = false
+    @State private var showIndraLicense = false
 
     var body: some Scene {
-        Window("Scan Desk", id: "workspace") {
+        Window("I Still Scan", id: "workspace") {
             WorkspaceView(scanner: scanner, document: document, signatures: signatures, localMCP: localMCP, indra: indra)
                 .frame(minWidth: 780, minHeight: 560)
                 .onAppear {
-                    scanner.onFile = { [weak scanDocument = document] url, dpi in
-                        scanDocument?.addScan(url, dpi: dpi)
+                    appDelegate.document = document
+                    document.onMCPJobFinished = localMCP.finish
+                    scanner.onFile = { [weak scanDocument = document] url, replaced, dpi in
+                        scanDocument?.addScan(url, replacing: replaced, dpi: dpi)
                     }
+                    scanner.onOrder = { [weak scanDocument = document] in scanDocument?.orderScanFiles($0) }
                     scanner.onFinish = { [weak scanDocument = document, weak activeScanner = scanner] outcome in
                         scanDocument?.finishScan(outcome, scannerStatus: activeScanner?.status ?? "")
                     }
                     scanner.startBrowsing()
+                    showIndraWelcome = indra == nil && indraPath.isEmpty
+                        && IndraOCR.bundledExecutable != nil && IndraOCR.bundledLicense != nil
                 }
+                .onChange(of: indra, initial: true) { document.setBackgroundOCREngine(indra) }
                 .onChange(of: localMCPEnabled, initial: true) { updateLocalMCP() }
+                .sheet(isPresented: $showIndraWelcome) { indraLicenseView }
         }
         .defaultSize(width: 1010, height: 720)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands { WorkspaceFileCommands() }
 
-        Window("MCP", id: MCPStatusButton.windowID) {
-            MCPDashboard(localMCP: localMCP, enabled: $localMCPEnabled, exportFolder: $mcpExportFolder,
+        Window("Agents", id: AgentsStatusButton.windowID) {
+            AgentsDashboard(localMCP: localMCP, enabled: $localMCPEnabled, exportFolder: $mcpExportFolder,
                          retry: updateLocalMCP)
                 .frame(minWidth: 480, minHeight: 420)
                 .onChange(of: localMCPEnabled, initial: true) { updateLocalMCP() }
@@ -52,13 +65,15 @@ struct ScanDeskApp: App {
         Settings {
             Form {
                 Section("OCR") {
-                    LabeledContent("Engine", value: "Indra")
+                    LabeledContent("Engine", value: indra != nil && indra == IndraOCR.bundledExecutable
+                                   ? "Indra (bundled)" : "Indra")
                     LabeledContent("Executable") {
                         Text(indra?.path ?? "Choose an Indra OCR executable")
                             .lineLimit(2)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                     }
+                    Text("Choose a trusted, locally installed Indra OCR engine. It receives the page images for each OCR batch.").font(.caption)
                     Button("Choose Executable…") {
                         let picker = NSOpenPanel()
                         picker.title = "Choose Indra OCR executable"
@@ -70,20 +85,40 @@ struct ScanDeskApp: App {
                     if !indraPath.isEmpty {
                         Button("Use Default") { indraPath = "" }
                     }
+                    if IndraOCR.bundledLicense != nil {
+                        Button(acceptedIndraLicense ? "View Bundled Model License…" : "Review Bundled OCR Terms…") {
+                            showIndraLicense = true
+                        }
+                    }
+                    Link("Indra OCR license", destination: URL(string: "https://github.com/datalab-to/indra#license")!)
                 }
                 SavedSignatureSettings(store: signatures)
-                Section("Local MCP") {
-                    MCPStatusButton(localMCP: localMCP, title: "Open MCP…")
+                Section("Agents") {
+                    AgentsStatusButton(localMCP: localMCP, title: "Open Agents…")
                 }
             }
             .formStyle(.grouped)
             .frame(width: 570, height: 560)
             .onChange(of: localMCPEnabled, initial: true) { updateLocalMCP() }
+            .sheet(isPresented: $showIndraLicense) { indraLicenseView }
         }
     }
 
+    private var acceptedIndraLicense: Bool {
+        acceptedIndraModelVersion == IndraOCR.bundledModelVersion
+    }
+
     private var indra: URL? {
-        IndraOCR.executable(configuredPath: indraPath)
+        IndraOCR.executable(configuredPath: indraPath, acceptedBundledLicense: acceptedIndraLicense)
+    }
+
+    @ViewBuilder private var indraLicenseView: some View {
+        if let url = IndraOCR.bundledLicense,
+           let terms = try? String(contentsOf: url, encoding: .utf8) {
+            IndraLicenseView(terms: terms, accepted: acceptedIndraLicense) {
+                acceptedIndraModelVersion = IndraOCR.bundledModelVersion
+            }
+        }
     }
 
     @MainActor
@@ -93,12 +128,67 @@ struct ScanDeskApp: App {
             return
         }
         localMCP.enable { [weak document, weak scanner] request in
-            guard let document, let scanner else { return ScanReply(error: "Open the Scan Desk workspace.") }
+            guard let document, let scanner else { return ScanReply(error: "Open the I Still Scan workspace.") }
             let defaults = UserDefaults.standard
-            let indra = IndraOCR.executable(configuredPath: defaults.string(forKey: "indraExecutablePath") ?? "")
+            let indra = IndraOCR.executable(
+                configuredPath: defaults.string(forKey: "indraExecutablePath") ?? "",
+                acceptedBundledLicense: defaults.string(forKey: "acceptedIndraModelVersion") == IndraOCR.bundledModelVersion
+            )
             return document.handleMCP(request, scanner: scanner, indra: indra,
                                       exportFolder: defaults.string(forKey: "mcpExportFolder") ?? "")
         }
+    }
+}
+
+private struct IndraLicenseView: View {
+    let terms: String
+    let accepted: Bool
+    let accept: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Indra OCR Model License").font(.title2.bold())
+            Text("This free build includes Indra OCR, which reads text on your Mac. Datalab’s modified OpenRAIL-M license includes limits on business use and attribution and share-alike terms for OCR output.")
+            ScrollView {
+                Text(verbatim: terms)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Link("Model by Datalab", destination: URL(string: "https://huggingface.co/datalab-to/indra-ocr")!)
+                Spacer()
+                Button(accepted ? "Done" : "Not Now", role: .cancel) { dismiss() }
+                if !accepted {
+                    Button("Agree and Enable OCR") {
+                        accept()
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 620, height: 510)
+    }
+}
+
+@MainActor
+private final class WorkspaceDelegate: NSObject, NSApplicationDelegate {
+    weak var document: ScanDocument?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let document else { return .terminateNow }
+        if document.canCloseWorkspace() { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Keep I Still Scan open?"
+        alert.informativeText = document.errorMessage ?? "A document operation is still running. Quitting now restores only the last saved draft."
+        alert.addButton(withTitle: "Keep Open")
+        alert.addButton(withTitle: "Quit Anyway")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
     }
 }
 
@@ -176,10 +266,17 @@ final class ScanDocument: ObservableObject {
         var primary: UUID?
     }
 
-    @Published private(set) var pages: [DocumentPage] = []
+    private(set) var pageRevision: UInt64 = 0
+    @Published private(set) var pages: [DocumentPage] = [] {
+        didSet {
+            pageRevision &+= 1
+            pruneBackgroundOCR()
+        }
+    }
     @Published private var pageSelection = PageSelection()
     @Published private var pdfOperation: PDFOperation?
     @Published private(set) var importing = false
+    @Published private(set) var hasPendingCameraImport = false
     @Published private(set) var checkingBlankPages = false
     @Published private(set) var blankReview: BlankPageReview?
     @Published private(set) var redactionReview: RedactionReview?
@@ -208,6 +305,7 @@ final class ScanDocument: ObservableObject {
     private var cachedPDF: PreparedPDF?
     private var exportWorker: Task<PreparedPDF, Error>?
     private var sharedDirectories = Set<String>()
+    var onMCPJobFinished: ((ScanJob) -> Void)?
     private var mcpScan: ScanJob?
     private var mcpExport: ScanJob?
     private var mcpOCR: ScanJob?
@@ -221,8 +319,22 @@ final class ScanDocument: ObservableObject {
     }
     private var ocrKey: OCRCacheKey?
     private var cachedText: [String]?
+    private var backgroundOCREngine: URL?
+    private var backgroundOCRQueue: [DocumentPage] = []
+    private var backgroundOCRWorker: Task<Void, Never>?
+    private var activeBackgroundOCR: [UUID: DocumentPage.Version] = [:]
+    @Published private var pendingBackgroundOCR: [UUID: DocumentPage.Version] = [:]
+    private var backgroundOCRCache: [DocumentPage.Version: PDFExport.PageRecognition] = [:]
+    private var backgroundOCRBytes = 0
+    var recognizingPageIDs: Set<UUID> { Set(pendingBackgroundOCR.keys) }
 
-    init(defaults: UserDefaults = .standard) {
+    private var draftStore: DraftStore?
+    private var importWorker: Task<DocumentImport.Result, Error>?
+    private var cameraImportTask: Task<Void, Never>?
+    private var importedPairNeedsConfirmation: Bool { duplexOrder.includesImports && !duplexOrder.canUndo }
+    var confirmImportedPair: Bool { importedPairNeedsConfirmation && canApplyDuplex }
+
+    init(defaults: UserDefaults = .standard, recoveryDirectory: URL? = nil) {
         self.defaults = defaults
         let options = defaults.data(forKey: Self.namingPreference)
             .flatMap { try? PropertyListDecoder().decode(ScanFilename.Options.self, from: $0) }
@@ -230,8 +342,34 @@ final class ScanDocument: ObservableObject {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("scandesk-\(UUID().uuidString)")
         do {
-            try files.createDirectory(at: directory, withIntermediateDirectories: false)
-            workspace = directory
+            if let recoveryDirectory {
+                let store = try DraftStore(directory: recoveryDirectory)
+                let snapshot = try store.read()
+                workspace = recoveryDirectory
+                draftStore = store
+                if let snapshot {
+                    pages = snapshot.pages
+                    documentDate = snapshot.date
+                    pdfNaming = snapshot.naming
+                    duplexOrder = snapshot.duplex
+                    redactionReview = snapshot.review
+                    if let saved = snapshot.saved { lastExport = (pages.map(\.version), saved.filename, saved.byteCount) }
+                    selection = pages.first?.id
+                    if !pages.isEmpty { message = "Restored your previous document." }
+                }
+                let depth = recoveryDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents.count
+                let roots = Set(pages.compactMap { $0.file.resolvingSymlinksInPath().standardizedFileURL.pathComponents.dropFirst(depth).first })
+                for url in (try? files.contentsOfDirectory(at: recoveryDirectory, includingPropertiesForKeys: nil)) ?? []
+                    where !roots.contains(url.lastPathComponent) && !["Document.plist", "draft.lock"].contains(url.lastPathComponent) {
+                    if url.lastPathComponent.hasPrefix("Share-") { sharedDirectories.insert(url.standardizedFileURL.path) }
+                    else { try? files.removeItem(at: url) }
+                }
+                pruneShares()
+                Task.detached(priority: .background) { DraftStore.sweepTemporaryFiles() }
+            } else {
+                try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                workspace = directory
+            }
         } catch {
             workspace = nil
             errorMessage = error.localizedDescription
@@ -239,7 +377,41 @@ final class ScanDocument: ObservableObject {
     }
 
     deinit {
-        if let workspace { try? FileManager.default.removeItem(at: workspace) }
+        backgroundOCRWorker?.cancel()
+        if draftStore == nil, let workspace { try? FileManager.default.removeItem(at: workspace) }
+    }
+
+    @discardableResult
+    private func checkpoint() -> Bool {
+        do {
+            guard let draftStore else { return true }
+            let saved = lastExport.flatMap { export in
+                export.pages == pages.map(\.version) ? DraftStore.Export(filename: export.filename, byteCount: export.byteCount) : nil
+            }
+            try draftStore.save(.init(pages: pages, date: documentDate, naming: pdfNaming, duplex: duplexOrder, review: redactionReview, saved: saved))
+            return true
+        } catch {
+            errorMessage = "Could not save your recovery draft. " + error.localizedDescription
+            return false
+        }
+    }
+
+    private func pruneShares() {
+        let now = Date()
+        for path in sharedDirectories {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            if let date = attributes?[.creationDate] as? Date, now.timeIntervalSince(date) < 86400 { continue }
+            releaseShare(URL(fileURLWithPath: path).appendingPathComponent("attachment"))
+        }
+    }
+
+    func releaseShare(_ url: URL) {
+        let directory = url.deletingLastPathComponent().standardizedFileURL
+        guard sharedDirectories.contains(directory.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: directory)
+            sharedDirectories.remove(directory.path)
+        } catch { if !FileManager.default.fileExists(atPath: directory.path) { sharedDirectories.remove(directory.path) } }
     }
 
     var selection: UUID? {
@@ -255,6 +427,7 @@ final class ScanDocument: ObservableObject {
     var exporting: Bool { pdfOperation != nil }
     var preparingShare: Bool { pdfOperation == .share }
     var exportingSelection: Bool { pdfOperation == .selectionExport }
+    var workspaceLocked: Bool { busy || redactionReview != nil }
     var busy: Bool { exporting || importing || recognizingText || checkingBlankPages || findingRedactions }
     var hasRedactions: Bool { pages.contains(where: \.hasRedactions) }
     var canUndoPageEdit: Bool { !previousPageEdit.isEmpty }
@@ -286,7 +459,7 @@ final class ScanDocument: ObservableObject {
     }
 
     func beginMarkup() {
-        guard inlineMarkup == nil, !busy, !choosingFiles, scanPass == nil,
+        guard inlineMarkup == nil, !workspaceLocked, !choosingFiles, scanPass == nil,
               selectedPageIDs.count == 1, let index = selectedIndex else { return }
         inlineMarkup = PageMarkupSession(page: pages[index])
     }
@@ -321,7 +494,7 @@ final class ScanDocument: ObservableObject {
         if let options = try? PropertyListEncoder().encode(naming.options) {
             defaults.set(options, forKey: Self.namingPreference)
         }
-        return true
+        return checkpoint()
     }
 
     func discardPDFNameSuggestion() {
@@ -334,19 +507,25 @@ final class ScanDocument: ObservableObject {
     }
 
     func newDocument() {
-        guard scanPass == nil, !busy, !choosingFiles else { return }
-        importSession = UUID()
-        invalidatePDFPreview()
-        var cleanupFailures: [String] = []
-        if let workspace {
-            do {
-                for file in try FileManager.default.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil)
-                    where !sharedDirectories.contains(file.standardizedFileURL.path) {
-                    do { try FileManager.default.removeItem(at: file) }
-                    catch { cleanupFailures.append(error.localizedDescription) }
-                }
-            } catch { cleanupFailures.append(error.localizedDescription) }
+        guard scanPass == nil, !workspaceLocked, !choosingFiles else { return }
+        pruneShares()
+        do {
+            var nextName = pdfNaming
+            nextName.title = ""
+            try draftStore?.save(.init(pages: [], date: nil, naming: nextName, duplex: DuplexOrder(), review: nil))
+        } catch {
+            errorMessage = "Could not reset the recovery draft. " + error.localizedDescription
+            return
         }
+        redactionReview = nil
+        mcpRedaction = nil
+        mcpScan = nil
+        mcpExport = nil
+        importSession = UUID()
+        cameraImportTask?.cancel()
+        cameraImportTask = nil
+        hasPendingCameraImport = false
+        invalidatePDFPreview()
         pages = []
         selection = nil
         duplexOrder = DuplexOrder()
@@ -356,15 +535,31 @@ final class ScanDocument: ObservableObject {
         documentDate = nil
         pdfNaming.title = ""
         message = ""
+        var cleanupFailures: [String] = []
+        if let workspace {
+            do {
+                for file in try FileManager.default.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil)
+                    where !["Document.plist", "draft.lock"].contains(file.lastPathComponent) && !sharedDirectories.contains(file.standardizedFileURL.path) {
+                    do { try FileManager.default.removeItem(at: file) }
+                    catch { cleanupFailures.append(error.localizedDescription) }
+                }
+            } catch { cleanupFailures.append(error.localizedDescription) }
+        }
         errorMessage = cleanupFailures.isEmpty ? nil : "Could not remove some temporary files. " + cleanupFailures.joined(separator: "\n")
     }
 
     @discardableResult
     func startScan(using scanner: ScannerController, job: ScanJob? = nil) -> Bool {
-        guard let workspace, !busy, !choosingFiles, scanPass == nil, !scanner.isBusy else { return false }
-        scanPass = ScanPass(startIndex: pages.count, oneSided: !scanner.automaticDuplex, jobID: job?.id)
+        guard !scanner.isBusy else { return false }
+        return startScan(automaticDuplex: scanner.automaticDuplex, job: job, acquire: scanner.scan)
+    }
+
+    @discardableResult
+    func startScan(automaticDuplex: Bool, job: ScanJob? = nil, acquire: (URL, Int) -> Bool) -> Bool {
+        guard let workspace, !workspaceLocked, !choosingFiles, scanPass == nil else { return false }
+        scanPass = ScanPass(startIndex: pages.count, oneSided: !automaticDuplex, jobID: job?.id)
         message = ""
-        guard scanner.scan(into: workspace) else {
+        guard acquire(workspace, DocumentImport.maxPages - pages.count) else {
             scanPass = nil
             return false
         }
@@ -383,6 +578,7 @@ final class ScanDocument: ObservableObject {
         scanPass = nil
         let captured = Array(pages.dropFirst(pass.startIndex))
         duplexOrder.record(captured, pairable: outcome == .completed && pass.oneSided && !pass.unreadablePage)
+        checkpoint()
         if let id = pass.jobID, id == mcpScan?.id {
             switch outcome {
             case .completed: mcpScan?.state = pass.unreadablePage ? .failed : .completed
@@ -390,18 +586,21 @@ final class ScanDocument: ObservableObject {
             case .failed: mcpScan?.state = .failed
             }
             mcpScan?.message = pass.unreadablePage ? "Some captured pages could not be added." : scannerStatus
+            if let mcpScan { onMCPJobFinished?(mcpScan) }
         }
+        if pass.unreadablePage { message = "Some scanner pages could not be added. Check the page count before exporting." }
         if case .completed = outcome, !pass.oneSided {
             startBlankCheck(captured)
         }
     }
 
     func applyDuplex() {
-        guard scanPass == nil, !busy, !choosingFiles else { return }
+        guard scanPass == nil, !workspaceLocked, !choosingFiles else { return }
         if let original = duplexOrder.restore() {
             invalidatePDFPreview()
             let byID = Dictionary(uniqueKeysWithValues: pages.map { ($0.id, $0) })
             pages = original.compactMap { byID[$0.id] }
+            checkpoint()
             message = "Restored scan order."
             return
         }
@@ -416,6 +615,7 @@ final class ScanDocument: ObservableObject {
         }
         invalidatePDFPreview()
         pages = reordered
+        checkpoint()
         message = "Paired \(pairing.frontCount) \(pairing.frontCount == 1 ? "sheet" : "sheets") in front/back order."
         let remembered = blanksToReviewAfterPairing
         blanksToReviewAfterPairing = []
@@ -443,43 +643,101 @@ final class ScanDocument: ObservableObject {
 
     func importFiles(
         _ urls: [URL],
-        load: @escaping @Sendable ([URL], URL) throws -> DocumentImport.Result = { try DocumentImport.load($0, into: $1) }
+        load: (@Sendable ([URL], URL) throws -> DocumentImport.Result)? = nil
     ) async {
         guard !urls.isEmpty else { return }
-        await importDocuments { try load(urls, $0) }
+        if let load { await importDocuments { try load(urls, $0) } }
+        else { await importInputs(urls.map(DocumentImport.Input.file)) }
     }
 
     func prepareCameraImport() -> ContinuityCameraImport.Receive? {
-        guard canReceiveImport else { return nil }
+        guard canReceiveImport, !hasPendingCameraImport else { return nil }
         let session = importSession
-        return { [weak self] inputs in
-            guard let self, self.importSession == session, self.canReceiveImport,
-                  self.inlineMarkup == nil, !inputs.isEmpty else { return false }
-            Task {
-                guard self.importSession == session, self.inlineMarkup == nil else { return }
-                await self.importDocuments { try DocumentImport.load(inputs, into: $0) }
+        return .init(ready: { [weak self] in
+            guard let self else { return false }
+            guard self.importSession == session, self.workspace != nil else {
+                self.errorMessage = "The workspace was cleared during capture. Import from your device again."
+                return false
+            }
+            return !self.hasPendingCameraImport
+        }, submit: { [weak self] inputs in
+            guard let self, self.importSession == session, !self.hasPendingCameraImport else { return false }
+            guard !inputs.isEmpty else {
+                self.errorMessage = "No readable photo or PDF arrived from your device. Try the capture again."
+                return false
+            }
+
+            // AppKit owns the capture files. Accept their staged copies before
+            // returning, even if a save or another operation is still running.
+            self.hasPendingCameraImport = true
+            self.cameraImportTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let document = self, document.importSession == session else { return }
+                    if document.canReceiveImport, document.inlineMarkup == nil {
+                        document.hasPendingCameraImport = false
+                        document.cameraImportTask = nil
+                        await document.importInputs(inputs, fromCamera: true)
+                        return
+                    }
+                    do { try await Task.sleep(for: .milliseconds(200)) }
+                    catch { return }
+                }
             }
             return true
+        })
+    }
+
+    func canCloseWorkspace() -> Bool {
+        guard !busy, scanPass == nil, !hasPendingCameraImport else { return false }
+        return finishMarkup() && checkpoint()
+    }
+
+    func cancelImport() { importWorker?.cancel() }
+
+    private func importInputs(_ inputs: [DocumentImport.Input], fromCamera: Bool = false) async {
+        let pageLimit = DocumentImport.maxPages - pages.count
+        let session = importSession
+        await importDocuments(fromCamera: fromCamera) { [weak self] workspace in
+            let used = try DocumentImport.storageUsed(in: workspace)
+            return try DocumentImport.load(inputs, into: workspace, pageLimit: pageLimit,
+                                           byteLimit: DocumentImport.maxWorkspaceBytes - used) { [weak self] index, count in
+                Task { @MainActor in
+                    if let self, self.importing, self.importSession == session {
+                        self.message = fromCamera ? "Adding capture \(index) of \(count)…" : "Importing file \(index) of \(count)…"
+                    }
+                }
+            }
         }
     }
 
-    private var canReceiveImport: Bool { workspace != nil && !busy && !choosingFiles && scanPass == nil }
+    private var canReceiveImport: Bool { workspace != nil && !workspaceLocked && !choosingFiles && scanPass == nil }
 
-    private func importDocuments(_ load: @escaping @Sendable (URL) throws -> DocumentImport.Result) async {
+    private func importDocuments(
+        fromCamera: Bool = false, _ load: @escaping @Sendable (URL) throws -> DocumentImport.Result
+    ) async {
         guard let workspace, canReceiveImport else { return }
         importing = true
-        message = "Importing files…"
-        defer { importing = false }
+        message = fromCamera ? "Adding iPhone or iPad capture…" : "Importing files…"
+        defer { importing = false; importWorker = nil }
         let worker = Task.detached(priority: .userInitiated) { try load(workspace) }
+        importWorker = worker
         do {
             let result = try await withTaskCancellationHandler {
                 try await worker.value
             } onCancel: { worker.cancel() }
             if !result.pages.isEmpty {
                 append(result.pages)
-                duplexOrder.record(result.pages, pairable: result.failures.isEmpty)
+                duplexOrder.record(result.pages, pairable: result.failures.isEmpty, imported: true)
+                checkpoint()
+                if fromCamera { selection = result.pages.first?.id }
+                enqueueBackgroundOCR(result.pages.filter {
+                    if case .pdf = $0.content { return true }
+                    return fromCamera
+                })
             }
-            message = "\(result.pages.count) pages imported."
+            let count = result.pages.count
+            let pageCount = "\(count) \(count == 1 ? "page" : "pages")"
+            message = fromCamera ? "Added \(pageCount) from iPhone or iPad." : "\(pageCount) imported."
             if !result.failures.isEmpty { errorMessage = result.failures.joined(separator: "\n") }
         } catch is CancellationError {
             message = "Import cancelled."
@@ -489,7 +747,98 @@ final class ScanDocument: ObservableObject {
         }
     }
 
-    func addScan(_ url: URL, dpi: Int) {
+    func setBackgroundOCREngine(_ engine: URL?) {
+        guard backgroundOCREngine != engine else { return }
+        backgroundOCREngine = engine
+        backgroundOCRWorker?.cancel()
+        backgroundOCRQueue.removeAll()
+        pendingBackgroundOCR.removeAll()
+        backgroundOCRCache.removeAll()
+        backgroundOCRBytes = 0
+    }
+
+    private func enqueueBackgroundOCR(_ imported: [DocumentPage]) {
+        guard backgroundOCREngine != nil, !imported.isEmpty else { return }
+        backgroundOCRQueue.append(contentsOf: imported)
+        pendingBackgroundOCR.merge(imported.map { ($0.id, $0.version) }) { _, newest in newest }
+        startBackgroundOCR()
+    }
+
+    private func startBackgroundOCR() {
+        guard backgroundOCRWorker == nil, let engine = backgroundOCREngine, !backgroundOCRQueue.isEmpty else { return }
+        let batch = Array(backgroundOCRQueue.prefix(PDFExport.ocrBatchSize))
+        backgroundOCRQueue.removeFirst(batch.count)
+        let versions = Dictionary(uniqueKeysWithValues: batch.map { ($0.id, $0.version) })
+        activeBackgroundOCR = versions
+        let (updates, reporter) = AsyncStream<(UUID, PDFExport.PageRecognition)>.makeStream()
+        let worker = Task.detached(priority: .utility) {
+            defer { reporter.finish() }
+            _ = try? PDFExport.recognizeText(pages: batch, indra: engine, pageFinished: {
+                reporter.yield(($0, $1))
+            })
+        }
+        backgroundOCRWorker = worker
+        Task { [weak self] in
+            for await (id, result) in updates {
+                guard let self, self.backgroundOCREngine == engine, let version = versions[id],
+                      self.pendingBackgroundOCR[id] == version else { continue }
+                let bytes = result.byteCount
+                if bytes <= PDFExport.maxOCRTextBytes - self.backgroundOCRBytes {
+                    self.backgroundOCRCache[version] = result
+                    self.backgroundOCRBytes += bytes
+                }
+                self.pendingBackgroundOCR.removeValue(forKey: id)
+            }
+            await worker.value
+            guard let self else { return }
+            for (id, version) in versions where self.pendingBackgroundOCR[id] == version {
+                self.pendingBackgroundOCR.removeValue(forKey: id)
+            }
+            self.backgroundOCRWorker = nil
+            self.activeBackgroundOCR.removeAll()
+            self.startBackgroundOCR()
+        }
+    }
+
+    private func pruneBackgroundOCR() {
+        guard backgroundOCRWorker != nil || !backgroundOCRCache.isEmpty else { return }
+        let current = Set(pages.map(\.version))
+        let retained = pendingBackgroundOCR.filter { current.contains($0.value) }
+        if pendingBackgroundOCR.count != retained.count {
+            pendingBackgroundOCR = retained
+            backgroundOCRQueue.removeAll { pendingBackgroundOCR[$0.id] == nil }
+        }
+        if activeBackgroundOCR.values.allSatisfy({ !current.contains($0) }) { backgroundOCRWorker?.cancel() }
+        for version in backgroundOCRCache.keys where !current.contains(version) {
+            backgroundOCRBytes -= backgroundOCRCache.removeValue(forKey: version)?.byteCount ?? 0
+        }
+    }
+
+    private func reusableBackgroundOCR(for versions: [DocumentPage.Version], engine: URL) async throws
+        -> [DocumentPage.Version: PDFExport.PageRecognition] {
+        // Saving can be cancelled independently of the recognition still running on the thumbnails.
+        while backgroundOCREngine == engine, versions.contains(where: { pendingBackgroundOCR[$0.id] == $0 }) {
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        try Task.checkCancellation()
+        guard backgroundOCREngine == engine else { return [:] }
+        var reusable: [DocumentPage.Version: PDFExport.PageRecognition] = [:]
+        for version in versions { reusable[version] = backgroundOCRCache[version] }
+        return reusable
+    }
+
+    func orderScanFiles(_ files: [URL]) {
+        guard let start = scanPass?.startIndex else { return }
+        let captured = pages.dropFirst(start)
+        let byFile = Dictionary(grouping: captured, by: \.file)
+        let ordered = files.flatMap { byFile[$0] ?? [] }
+        if ordered.count == captured.count && !ordered.map(\.id).elementsEqual(captured.map(\.id)) {
+            pages.replaceSubrange(start..., with: ordered)
+            checkpoint()
+        }
+    }
+
+    func addScan(_ url: URL, replacing replaced: URL? = nil, dpi: Int) {
         guard let workspace, scanPass != nil else { return }
         guard url.isFileURL else { scanPass?.unreadablePage = true; return }
         do {
@@ -500,7 +849,13 @@ final class ScanDocument: ObservableObject {
                 file = workspace.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
                 try FileManager.default.copyItem(at: url, to: file)
             }
-            append(try DocumentPage.pages(at: file, name: "Scan \(pages.count + 1)", scannerDPI: dpi))
+            let old = pages.filter { $0.file == replaced }
+            let captured = try DocumentPage.pages(at: file, name: "Scan \(pages.count + 1)", scannerDPI: dpi,
+                                                  pageLimit: DocumentImport.maxPages - pages.count + old.count)
+            if !old.isEmpty { pages.removeAll { $0.file == replaced } }
+            append(captured)
+            if let replaced, owns(replaced), checkpoint() { try? FileManager.default.removeItem(at: replaced) }
+            enqueueBackgroundOCR(captured)
             message = ""
         } catch {
             scanPass?.unreadablePage = true
@@ -519,15 +874,17 @@ final class ScanDocument: ObservableObject {
         invalidatePDFPreview()
         if documentDate == nil, !added.isEmpty { documentDate = .now }
         pages.append(contentsOf: added)
+        checkpoint()
         if selectedPageIDs.count <= 1, let first = added.first { selection = first.id }
     }
 
     func moveSelection(by offset: Int) {
-        guard scanPass == nil, !busy, selectedPageIDs.count == 1,
+        guard scanPass == nil, !workspaceLocked, selectedPageIDs.count == 1,
               let index = selectedIndex, pages.indices.contains(index + offset) else { return }
         invalidatePDFPreview()
         duplexOrder.invalidateUndo()
         pages.swapAt(index, index + offset)
+        checkpoint()
     }
 
     func rotateSelection(clockwise: Bool) {
@@ -549,7 +906,7 @@ final class ScanDocument: ObservableObject {
 
     @discardableResult
     func editPage(_ original: DocumentPage.Version, adjustments: PageAdjustments) -> Bool {
-        guard !busy, !choosingFiles, scanPass == nil,
+        guard !workspaceLocked, !choosingFiles, scanPass == nil,
               let page = pages.first(where: { $0.version == original }) else { return false }
         replaceEditedPages([page.id: page.adjusted(adjustments)])
         return true
@@ -557,7 +914,7 @@ final class ScanDocument: ObservableObject {
 
     @discardableResult
     func editPageMarkup(_ original: DocumentPage.Version, markup: [PageMarkup]) -> Bool {
-        guard !busy, !choosingFiles, scanPass == nil,
+        guard !workspaceLocked, !choosingFiles, scanPass == nil,
               var page = pages.first(where: { $0.version == original }) else { return false }
         page.markup = markup.filter { !$0.content.isEmpty }
         replaceEditedPages([page.id: page])
@@ -570,7 +927,7 @@ final class ScanDocument: ObservableObject {
     }
 
     private func replaceEditedPages(_ changes: [UUID: DocumentPage], recordingUndo: Bool = true) {
-        guard scanPass == nil, !busy, !choosingFiles else { return }
+        guard scanPass == nil, !workspaceLocked, !choosingFiles else { return }
         var previous: [UUID: DocumentPage] = [:]
         let updated = pages.map { page in
             guard let edited = changes[page.id], edited.version != page.version else { return page }
@@ -580,6 +937,7 @@ final class ScanDocument: ObservableObject {
         guard !previous.isEmpty else { return }
         invalidatePDFPreview()
         pages = updated
+        checkpoint()
         previousPageEdit = recordingUndo ? previous : [:]
         message = recordingUndo ? "Page edits applied." : "Last page edit undone."
     }
@@ -589,7 +947,7 @@ final class ScanDocument: ObservableObject {
     }
 
     private func startBlankCheck(_ candidates: [DocumentPage], previouslyMarked: Set<DocumentPage.Version> = []) {
-        guard !candidates.isEmpty, !busy, !choosingFiles, scanPass == nil else { return }
+        guard !candidates.isEmpty, !workspaceLocked, !choosingFiles, scanPass == nil else { return }
         checkingBlankPages = true
         blankReview = nil
         let worker = Task.detached(priority: .utility) {
@@ -639,7 +997,7 @@ final class ScanDocument: ObservableObject {
     }
 
     func applyBlankReview(_ ids: Set<UUID>, action: BlankPageReview.Action = .remove) {
-        guard scanPass == nil, !busy, !choosingFiles, let review = blankReview else { return }
+        guard scanPass == nil, !workspaceLocked, !choosingFiles, let review = blankReview else { return }
         let items = review.items.filter { ids.contains($0.id) }
         let approved = Set(items.map(\.id))
         guard !approved.isEmpty else { return }
@@ -676,7 +1034,7 @@ final class ScanDocument: ObservableObject {
     }
 
     func removeSelection() {
-        guard scanPass == nil, !busy, !choosingFiles, selectedPageIDs.count == 1 else { return }
+        guard scanPass == nil, !workspaceLocked, !choosingFiles, selectedPageIDs.count == 1 else { return }
         removePages(selectedPageIDs)
     }
 
@@ -687,12 +1045,14 @@ final class ScanDocument: ObservableObject {
         let retainedIDs = selectedPageIDs.subtracting(ids)
         let retainedPrimary = selection.flatMap { ids.contains($0) ? nil : $0 }
         invalidatePDFPreview()
+        duplexOrder.abandonPendingPairing(for: ids)
         duplexOrder.invalidateUndo()
         pages.removeAll { ids.contains($0.id) }
+        let persisted = checkpoint()
         blanksToReviewAfterPairing = blanksToReviewAfterPairing.filter { !ids.contains($0.id) }
         previousPageEdit = previousPageEdit.filter { !ids.contains($0.key) }
         let retainedSources = Set(pages.map(\.file))
-        for file in Set(removed.map(\.file)).subtracting(retainedSources) where owns(file) {
+        for file in Set(removed.map(\.file)).subtracting(retainedSources) where persisted && owns(file) {
             try? FileManager.default.removeItem(at: file)
         }
         if retainedIDs.isEmpty {
@@ -705,8 +1065,7 @@ final class ScanDocument: ObservableObject {
     private func invalidatePDFPreview(documentChanged: Bool = true) {
         if documentChanged {
             discardPDFNameSuggestion()
-            redactionReview = nil
-            mcpRedaction = nil
+            if redactionReview == nil { mcpRedaction = nil }
             cachedText = nil
             ocrKey = nil
             mcpOCR = nil
@@ -793,6 +1152,11 @@ final class ScanDocument: ObservableObject {
 
     func prepareSharedPDF(searchable: Bool, indra: URL?) async -> URL? {
         guard let workspace, canPreparePDF(searchable: searchable, indra: indra) else { return nil }
+        pruneShares()
+        guard sharedDirectories.count < 24 else {
+            errorMessage = "Recent share attachments are still available to their recipients. Save the PDF to share another copy, or try again tomorrow."
+            return nil
+        }
         let directory = workspace.appendingPathComponent("Share-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -810,6 +1174,15 @@ final class ScanDocument: ObservableObject {
             return nil
         }
 
+        let retainedBytes = sharedDirectories.reduce(Int64.zero) { total, path in
+            let files = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: path), includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return files.reduce(total) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        }
+        guard retainedBytes + result.fileSize <= 2 * 1024 * 1024 * 1024 else {
+            try? FileManager.default.removeItem(at: directory)
+            errorMessage = "The sharing storage limit was reached. Use Save PDF to share this document."
+            return nil
+        }
         if result.ocrPages > 0, result.recognizedLines == 0 {
             message = "Indra found no text in the PDF."
         }
@@ -835,6 +1208,8 @@ final class ScanDocument: ObservableObject {
         let selectionOnly = operation == .selectionExport
         let key = PDFCacheKey(pages: queuedPages.map(\.version), indra: indra,
                               compression: compression, flattenMarkup: flattenMarkup)
+        let previous = cachedPDF
+        let reuseOCR = previous?.key.pages == key.pages && previous?.key.indra == indra ? previous?.result.recognition : nil
         let reusable: PreparedPDF?
         if let cachedPDF, cachedPDF.key == key, FileManager.default.fileExists(atPath: cachedPDF.url.path) {
             reusable = cachedPDF
@@ -843,7 +1218,11 @@ final class ScanDocument: ObservableObject {
             reusable = nil
         }
         let cacheURL = reusable?.url ?? workspace.appendingPathComponent("Prepared-\(UUID().uuidString).pdf")
-        let preview = !selectionOnly && indra != nil && reusable == nil
+        let canReuseBackgroundOCR = indra != nil && backgroundOCREngine == indra && !queuedPages.contains(where: \.hasRedactions)
+        let allPagesPendingOrRecognized = canReuseBackgroundOCR && key.pages.allSatisfy {
+            backgroundOCRCache[$0] != nil || pendingBackgroundOCR[$0.id] == $0
+        }
+        let preview = !selectionOnly && indra != nil && reusable == nil && reuseOCR == nil && !allPagesPendingOrRecognized
             ? workspace.appendingPathComponent("Preview-\(UUID().uuidString).pdf") : nil
         pdfOperation = operation
         cancellingPDF = false
@@ -859,22 +1238,31 @@ final class ScanDocument: ObservableObject {
         message = ""
         defer {
             if selectionOnly, reusable == nil { try? FileManager.default.removeItem(at: cacheURL) }
+            if operation == .mcpExport, let mcpExport { onMCPJobFinished?(mcpExport) }
             exportWorker = nil
             pdfOperation = nil
             exportProgress = nil
             cancellingPDF = false
         }
         let (updates, reporter) = AsyncStream<PDFExport.Progress>.makeStream()
-        let worker = Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) { [weak self] in
             defer { reporter.finish() }
             do {
                 let prepared: PreparedPDF
                 if let reusable {
                     prepared = reusable
                 } else {
+                    let importedText: [DocumentPage.Version: PDFExport.PageRecognition]
+                    if canReuseBackgroundOCR, reuseOCR == nil, let indra {
+                        reporter.yield(.preparingOCR)
+                        importedText = try await self?.reusableBackgroundOCR(for: key.pages, engine: indra) ?? [:]
+                    } else {
+                        importedText = [:]
+                    }
                     let result = try PDFExport.write(
                         pages: queuedPages, to: cacheURL, indra: indra,
-                        compression: compression, flattenMarkup: flattenMarkup, previewAt: preview
+                        compression: compression, flattenMarkup: flattenMarkup, previewAt: preview, reuseOCR: reuseOCR,
+                        reusingPages: importedText
                     ) { reporter.yield($0) }
                     prepared = PreparedPDF(key: key, url: cacheURL, result: result)
                 }
@@ -918,6 +1306,7 @@ final class ScanDocument: ObservableObject {
             removeDraftPreview()
             if operation != .share {
                 lastExport = (queuedPages.map(\.version), destination.lastPathComponent, result.fileSize)
+                checkpoint()
                 let size = ByteCountFormatter.string(fromByteCount: result.fileSize, countStyle: .file)
                 if result.ocrPages > 0, result.recognizedLines == 0 {
                     message = "PDF saved (\(size)). Indra found no text."
@@ -925,6 +1314,7 @@ final class ScanDocument: ObservableObject {
                     message = "Saved \(destination.lastPathComponent) (\(size))."
                 }
             }
+            if result.keptStandard { message += " The standard PDF was already as small or smaller." }
             if operation == .mcpExport {
                 mcpExport?.state = .completed
                 mcpExport?.message = message
@@ -968,7 +1358,10 @@ final class ScanDocument: ObservableObject {
             ))
         }
         guard inlineMarkup == nil else {
-            return ScanReply(error: "Finish Markup in the Scan Desk window before using this tool.")
+            return ScanReply(error: "Finish Markup in the I Still Scan window before using this tool.")
+        }
+        if redactionReview != nil && !(request.command == .suggestRedactions && request.redactionTargets == nil) {
+            return ScanReply(error: "Review the pending redactions in I Still Scan first.")
         }
         if request.command == .getOCRText {
             return getMCPText(request, scanner: scanner, indra: indra)
@@ -981,21 +1374,22 @@ final class ScanDocument: ObservableObject {
         }
         if request.command == .cancelScan {
             guard let id = request.jobID, scanPass?.jobID == id, scanner.canCancel else {
-                return ScanReply(error: "That MCP scan job is no longer cancellable. Check status.")
+                return ScanReply(error: "That agent scan job is no longer cancellable. Check status.")
             }
             cancelScan(using: scanner)
             return ScanReply(job: mcpScan)
         }
         guard !busy, !choosingFiles, !scanner.isBusy, scanPass == nil else {
-            return ScanReply(error: "Scan Desk is busy. Check status before trying again.")
+            return ScanReply(error: "I Still Scan is busy. Check status before trying again.")
         }
         switch request.command {
         case .startScan:
-            guard scanner.selectedID != nil else { return ScanReply(error: "Select a scanner in Scan Desk.") }
+            guard scanner.selectedID != nil else { return ScanReply(error: "Select a scanner in I Still Scan.") }
             let job = ScanJob()
             guard startScan(using: scanner, job: job) else { return ScanReply(error: scanner.status) }
             return ScanReply(job: job)
         case .pairDuplex:
+            guard !importedPairNeedsConfirmation else { return ScanReply(error: "Confirm the imported passes using Pair Duplex Passes in I Still Scan.") }
             if let error = pairDuplex() { return ScanReply(error: error) }
             return ScanReply(message: message)
         case .exportPDF:
@@ -1005,7 +1399,7 @@ final class ScanDocument: ObservableObject {
         case .suggestRedactions:
             return startRedactionSearch(request)
         case .status, .cancelScan, .getOCRText:
-            return ScanReply(error: "Unexpected Scan Desk command.")
+            return ScanReply(error: "Unexpected I Still Scan command.")
         }
     }
 
@@ -1031,7 +1425,7 @@ final class ScanDocument: ObservableObject {
         }
         if request.jobID != nil { return ScanReply(job: mcpOCR) }
         guard !busy, !choosingFiles, !scanner.isBusy, scanPass == nil else {
-            return ScanReply(error: "Scan Desk is busy. Check status before trying again.")
+            return ScanReply(error: "I Still Scan is busy. Check status before trying again.")
         }
         let queuedPages = pages
         let job = ScanJob()
@@ -1043,11 +1437,17 @@ final class ScanDocument: ObservableObject {
         let (updates, reporter) = AsyncStream<PDFExport.Progress>.makeStream()
         let worker = Task.detached(priority: .userInitiated) {
             defer { reporter.finish() }
-            return try PDFExport.recognizeText(pages: queuedPages, indra: indra) { reporter.yield($0) }.textPages
+            return try PDFExport.recognizeText(pages: queuedPages, indra: indra, progress: { reporter.yield($0) }).textPages
         }
         ocrWorker = worker
         Task {
-            defer { recognizingText = false; ocrWorker = nil; exportProgress = nil; cancellingPDF = false }
+            defer {
+                if let mcpOCR { onMCPJobFinished?(mcpOCR) }
+                recognizingText = false
+                ocrWorker = nil
+                exportProgress = nil
+                cancellingPDF = false
+            }
             do {
                 for await progress in updates { exportProgress = progress }
                 let text = try await worker.value
@@ -1076,12 +1476,12 @@ final class ScanDocument: ObservableObject {
         let clientName = MCPClientIdentity(name: request.client?.name ?? "").name
         let suggestion = PDFNameSuggestion(title: title, clientName: clientName, pages: source.pages)
         if pdfNameSuggestion != suggestion { pdfNameSuggestion = suggestion }
-        return ScanReply(message: "Suggestion ready for review in Scan Desk’s Rename popup. The user can edit it and click Apply before exporting.")
+        return ScanReply(message: "Suggestion ready for review in I Still Scan’s Rename popup. The user can edit it and click Apply before exporting.")
     }
 
     private func startRedactionSearch(_ request: ScanRequest) -> ScanReply {
         guard redactionReview == nil else {
-            return ScanReply(error: "Review or cancel the current redaction suggestions in Scan Desk first.")
+            return ScanReply(error: "Review or cancel the current redaction suggestions in I Still Scan first.")
         }
         guard let job = mcpOCR, request.jobID == job.id, job.state == .completed,
               ocrKey?.pages == pages.map(\.version) else {
@@ -1103,14 +1503,18 @@ final class ScanDocument: ObservableObject {
         }
         redactionWorker = worker
         Task {
-            defer { findingRedactions = false; redactionWorker = nil }
+            defer {
+                if let mcpRedaction { onMCPJobFinished?(mcpRedaction) }
+                findingRedactions = false
+                redactionWorker = nil
+            }
             do {
                 let review = try await worker.value
                 guard !worker.isCancelled else { throw CancellationError() }
-                if !review.items.isEmpty { redactionReview = review }
+                if !review.items.isEmpty { redactionReview = review; checkpoint() }
                 let count = review.items.count
                 let result = count == 0 ? "No matching text found. Use Markup → Redact to mark areas manually."
-                    : "Found \(count) \(count == 1 ? "line" : "lines") for review in Scan Desk."
+                    : "Found \(count) \(count == 1 ? "line" : "lines") for review in I Still Scan."
                 let missing = review.unmatched.count
                 let unmatched = missing == 0 ? "" : " Could not locate \(missing) suggested \(missing == 1 ? "phrase" : "phrases")."
                 message = result + unmatched
@@ -1134,6 +1538,7 @@ final class ScanDocument: ObservableObject {
     func dismissRedactionReview() {
         guard redactionReview != nil else { return }
         redactionReview = nil
+        checkpoint()
         message = "Redaction suggestions dismissed."
         mcpRedaction?.message = message
     }
@@ -1150,6 +1555,7 @@ final class ScanDocument: ObservableObject {
             return edited
         }
         let completed = mcpRedaction
+        redactionReview = nil
         replaceEditedPages(Dictionary(uniqueKeysWithValues: changed.map { ($0.id, $0) }))
         mcpRedaction = completed
         message = "Added \(selected.count) \(selected.count == 1 ? "redaction" : "redactions"). Export a redacted copy when ready."
@@ -1157,12 +1563,12 @@ final class ScanDocument: ObservableObject {
     }
 
     private func startMCPExport(_ request: ScanRequest, indra: URL?, folder: String) -> ScanReply {
-        guard redactionReview == nil else { return ScanReply(error: "Review the pending redactions in Scan Desk before exporting.") }
+        guard redactionReview == nil else { return ScanReply(error: "Review the pending redactions in I Still Scan before exporting.") }
         guard !pages.isEmpty else { return ScanReply(error: "There are no pages to export.") }
         var isDirectory: ObjCBool = false
         guard !folder.isEmpty, FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            return ScanReply(error: "Choose an export folder under MCP → Setup in Scan Desk.")
+            return ScanReply(error: "Choose an export folder under Agents → Setup in I Still Scan.")
         }
         guard let name = request.filename, name.utf8.count <= 255,
               name.count > 4, name.lowercased().hasSuffix(".pdf"), !name.hasPrefix("."),
@@ -1200,6 +1606,7 @@ private struct WorkspaceView: View {
     let localMCP: LocalMCP
     let indra: URL?
     @AppStorage("searchableExport") private var searchable = true
+    @State private var confirmPair = false
     @State private var confirmNewDocument = false
     @State private var showingScanSetup = false
     @State private var showingDocumentInfo = false
@@ -1213,7 +1620,7 @@ private struct WorkspaceView: View {
 
     private var accent: Color { ScanDeskStyle.accent(colorScheme) }
     private var canvasColor: NSColor { ScanDeskStyle.canvas(colorScheme) }
-    private var controlsLocked: Bool { document.busy || scanner.isBusy }
+    private var controlsLocked: Bool { document.workspaceLocked || scanner.isBusy }
     private var showingWorkspaceDialog: Bool {
         exportDraft != nil || pendingExport != nil || editingPage != nil || document.blankReview != nil
             || showingRedactionReview || confirmNewDocument || document.errorMessage != nil
@@ -1249,8 +1656,7 @@ private struct WorkspaceView: View {
             renamePDF: canRenamePDF ? showRename : nil,
             savePDF: canOutputPDF ? { showExportSetup() } : nil
         ))
-        .toolbar { workspaceToolbar }
-        .safeAreaInset(edge: .top, spacing: 0) { legacyToolbar }
+        .safeAreaInset(edge: .top, spacing: 0) { workspaceActions }
         .sheet(item: $editingPage) { page in
             PageEditor(page: page) { edits in
                 if document.editPage(page.version, adjustments: edits) { editingPage = nil }
@@ -1274,24 +1680,26 @@ private struct WorkspaceView: View {
             BlankPageReviewSheet(review: review, apply: document.applyBlankReview, close: document.dismissBlankReview)
         }
         .sheet(item: Binding(get: { showingRedactionReview ? document.redactionReview : nil }, set: { review in
-            if review == nil { document.dismissRedactionReview(); showingRedactionReview = false }
+            if review == nil { showingRedactionReview = false }
         })) { review in
             RedactionReviewSheet(review: review, apply: document.applyRedactionReview, close: document.dismissRedactionReview)
         }
-        .onChange(of: document.redactionReview?.id) { _, id in
+        .onChange(of: document.redactionReview?.id, initial: true) { _, id in
             showingRedactionReview = id != nil && editingPage == nil && document.blankReview == nil
                 && document.errorMessage == nil && !confirmNewDocument && !editingPDFName
                 && !showingScanSetup && !showingDocumentInfo
         }
-        .onChange(of: scanner.selectedID, initial: true) { scanner.checkDuplexSupport() }
-        .onChange(of: scanner.source) { scanner.checkDuplexSupport() }
-        .confirmationDialog("Start a new document?", isPresented: $confirmNewDocument, titleVisibility: .visible) {
-            Button("Discard Pages", role: .destructive) { document.newDocument() }
+
+        .confirmationDialog("Pair these imported batches?", isPresented: $confirmPair, titleVisibility: .visible) {
+            Button("Pair Fronts and Reversed Backs") { document.applyDuplex() }
+        } message: { Text("Check that the two batches contain the same sheets, with the backs in reverse order.") }
+        .confirmationDialog("Clear this document?", isPresented: $confirmNewDocument, titleVisibility: .visible) {
+            Button("Clear Pages", role: .destructive) { document.newDocument() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The current scan queue contains pages or edits you haven’t exported.")
         }
-        .alert("Scan Desk", isPresented: Binding(
+        .alert("I Still Scan", isPresented: Binding(
             get: { document.errorMessage != nil },
             set: { if !$0 { document.errorMessage = nil } }
         )) {
@@ -1325,7 +1733,7 @@ private struct WorkspaceView: View {
             return document.prepareCameraImport()
         }
         .accessibilityLabel("Import from iPhone or iPad")
-        .disabled(!canImportFiles)
+        .disabled(!canImportFiles || document.hasPendingCameraImport)
     }
 
     private func showRename() {
@@ -1338,85 +1746,97 @@ private struct WorkspaceView: View {
     }
 
     private func finishExportSetup() {
-        document.endExportSetup()
-        guard let pendingExport else { return }
+        guard let pendingExport else {
+            document.endExportSetup()
+            return
+        }
         self.pendingExport = nil
         Task {
+            document.endExportSetup()
             await document.saveExport(pendingExport.draft, settings: pendingExport.settings,
                                       filename: pendingExport.filename, indra: indra)
         }
     }
 
-    @ToolbarContentBuilder
-    private var workspaceToolbar: some ToolbarContent {
-        if #available(macOS 26, *) {
-            ToolbarItemGroup(placement: .automatic) { captureActions }
-            ToolbarSpacer(.flexible, placement: .automatic)
-            ToolbarItemGroup(placement: .automatic) { outputActions }
-        }
-    }
-
-    @ViewBuilder
-    private var legacyToolbar: some View {
-        if #unavailable(macOS 26) {
-            VStack(spacing: 0) {
-                HStack {
-                    captureActions
-                    Spacer()
-                    outputActions
+    private var workspaceActions: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: ScanDeskStyle.compact) {
+                importButton
+                phoneImportButton
+                scanControls
+                if canResetDocument {
+                    Button("Clear", systemImage: "trash", action: startNewDocument)
+                        .labelStyle(.titleAndIcon)
+                        .fixedSize()
+                        .help("Clear the current queue and start a new document")
+                        .disabled(!canStartNewDocument)
                 }
-                .padding(.horizontal, ScanDeskStyle.standard)
-                .padding(.vertical, ScanDeskStyle.compact)
-                Divider()
+                Spacer()
+                saveButton
+                shareButton
             }
-            .background(ScanDeskStyle.panel)
+            .buttonStyle(.bordered)
+            .padding(.horizontal, ScanDeskStyle.standard)
+            .padding(.vertical, ScanDeskStyle.compact)
+            Divider()
         }
+        .background(ScanDeskStyle.panel)
     }
 
-    @ViewBuilder
-    private var captureActions: some View {
+    private var importButton: some View {
         Button(action: importFiles) {
             ScanDeskActionLabel(title: "Import Files…", symbol: ScanDeskActionLabel.importSymbol,
                                 busyTitle: document.importing ? "Importing…" : nil)
+                .labelStyle(.titleAndIcon)
         }
         .help("Import images or PDF files")
         .disabled(!canImportFiles)
-
-        cameraButton().fixedSize()
-
-        if scanner.isBusy {
-            Button(scanner.isCheckingDuplex ? "Cancel Check" : "Cancel Scan", systemImage: "xmark.circle") {
-                document.cancelScan(using: scanner)
-            }
-            .disabled(!scanner.canCancel)
-        } else {
-            scanButton
-        }
     }
 
-    private var scanButton: some View {
-        Button(action: startScan) {
-            Label("Scan", systemImage: "scanner").labelStyle(.titleAndIcon)
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(!canScan)
-        .help("Scan using the current settings")
+    private var phoneImportButton: some View {
+        cameraButton()
+            .frame(width: ScanDeskStyle.toolbarIconWidth, height: ScanDeskStyle.toolbarIconHeight)
     }
 
     @ViewBuilder
-    private var outputActions: some View {
-        SharePDFButton(isPreparing: document.preparingShare) {
+    private var scanControls: some View {
+        if document.importing {
+            Button("Cancel Import", systemImage: "xmark.circle", action: document.cancelImport)
+                .labelStyle(.titleAndIcon)
+        } else if scanner.isBusy {
+            Button(scanner.isCheckingDuplex ? "Cancel Check" : "Cancel Scan", systemImage: "xmark.circle") {
+                document.cancelScan(using: scanner)
+            }
+            .labelStyle(.titleAndIcon)
+            .disabled(!scanner.canCancel)
+        } else {
+            Button(action: startScan) {
+                Label("Scan", systemImage: "scanner").labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accent)
+            .disabled(!canScan)
+            .help(scanner.selectedID == nil ? "Select a scanner in Scan Setup" : "Scan using the current settings")
+        }
+    }
+
+    private var shareButton: some View {
+        SharePDFButton(isPreparing: document.preparingShare, release: document.releaseShare) {
             guard document.finishMarkup() else { return nil }
             return await document.prepareSharedPDF(searchable: searchable, indra: indra)
         }
+        .fixedSize()
         .disabled(document.workspace == nil || !canOutputPDF)
+        .help(document.pages.isEmpty ? "Add a page to share a PDF" : "Share the current document as a PDF")
+    }
 
+    private var saveButton: some View {
         Button {
             showExportSetup()
         } label: {
             Label("Save PDF…", systemImage: "arrow.down.doc").labelStyle(.titleAndIcon)
         }
-        .help("Save the current document as a PDF")
+        .help(document.pages.isEmpty ? "Add a page to save a PDF" : "Save the current document as a PDF")
         .keyboardShortcut("e")
         .disabled(!canOutputPDF)
     }
@@ -1428,16 +1848,25 @@ private struct WorkspaceView: View {
                 .accessibilityAddTraits(.isHeader)
             Form {
                 Picker("Device", selection: $scanner.selectedID) {
-                    if scanner.devices.isEmpty { Text("No scanner found").tag(nil as ObjectIdentifier?) }
+                    if scanner.selectedID == nil { Text(scanner.devices.isEmpty ? "No scanner found" : "Choose scanner").tag(nil as String?) }
                     ForEach(scanner.devices) { device in
                         Text(device.name).tag(Optional(device.id))
                     }
                 }
                 Picker("Source", selection: $scanner.source) {
-                    ForEach(ScanSource.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(scanner.availableSources) { Text($0.rawValue).tag($0) }
                 }
                 Picker("Resolution", selection: $scanner.dpi) {
-                    ForEach([150, 300, 600], id: \.self) { Text("\($0) dpi").tag($0) }
+                    ForEach(scanner.resolutions, id: \.self) { Text("\($0) dpi").tag($0) }
+                }
+                Picker("Scan Mode", selection: $scanner.colorMode) {
+                    ForEach(ScanColorMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                if !scanner.paperSizes.isEmpty {
+                    Picker("Paper", selection: $scanner.paperType) {
+                        Text("Driver default").tag(nil as Int?)
+                        ForEach(scanner.paperSizes, id: \.0) { item in Text(item.1).tag(Optional(item.0)) }
+                    }
                 }
                 Toggle("Automatic duplex", isOn: Binding(
                     get: { scanner.automaticDuplex },
@@ -1452,8 +1881,9 @@ private struct WorkspaceView: View {
                 Text("Automatic duplex is unavailable for this paper source.")
                     .font(ScanDeskStyle.metadata)
                     .foregroundStyle(.secondary)
-            } else if scanner.selectedID != nil, scanner.duplexSupport == nil, !controlsLocked {
-                Button("Check Duplex Support") { scanner.checkDuplexSupport() }
+            }
+            if scanner.selectedID != nil, scanner.needsCapabilityCheck, !controlsLocked {
+                Button("Load Scanner Settings") { scanner.checkDuplexSupport() }
             }
 
             Divider()
@@ -1477,37 +1907,42 @@ private struct WorkspaceView: View {
 
     private var pagesSidebar: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Pages")
-                    .font(ScanDeskStyle.heading)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: ScanDeskStyle.tight)
-                if awaitingScannedPage {
-                    ProgressView().controlSize(.small).accessibilityLabel("Receiving pages")
+            if !document.pages.isEmpty {
+                HStack {
+                    let count = document.pages.count
+                    Text("\(count.formatted()) \(count == 1 ? "page" : "pages")")
+                        .font(ScanDeskStyle.metadata.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: ScanDeskStyle.tight)
+                    pageTools
                 }
-                if !document.pages.isEmpty {
-                    Button("New Document", systemImage: "plus", action: startNewDocument)
-                        .labelStyle(.iconOnly)
-                        .controlSize(.small)
-                        .help("Clear the current queue and start a new document")
-                        .disabled(!canStartNewDocument)
-                }
-                pageTools
-                Text(document.pages.count.formatted())
-                    .font(ScanDeskStyle.metadata.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("\(document.pages.count) pages")
+                .padding(.horizontal, ScanDeskStyle.standard)
+                .padding(.vertical, ScanDeskStyle.compact)
             }
-            .padding(.horizontal, ScanDeskStyle.standard)
-            .padding(.vertical, ScanDeskStyle.compact)
 
-            PageSidebarList(pages: document.pages, selectedIDs: document.selectedPageIDs,
+            PageSidebarList(pages: document.pages, revision: document.pageRevision, recognizingPageIDs: document.recognizingPageIDs,
+                            selectedIDs: document.selectedPageIDs,
                             primaryID: document.selection, waitingForPage: awaitingScannedPage,
                             canDragPages: document.inlineMarkup == nil && document.redactionReview == nil && !document.findingRedactions,
                             onSelection: document.selectWorkspacePages) { document.errorMessage = $0 }
+                .overlay {
+                    if document.pages.isEmpty && !awaitingScannedPage {
+                        VStack(spacing: ScanDeskStyle.tight) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.title2)
+                                .accessibilityHidden(true)
+                            Text("No pages yet").font(ScanDeskStyle.metadata)
+                        }
+                        .foregroundStyle(.secondary)
+                        .allowsHitTesting(false)
+                    }
+                }
 
-            Divider()
-            pageActions
+            if !document.pages.isEmpty {
+                Divider()
+                pageActions
+            }
         }
         .background(ScanDeskStyle.panel)
     }
@@ -1563,7 +1998,7 @@ private struct WorkspaceView: View {
                 .frame(maxWidth: .infinity)
             Button(document.canUndoDuplex ? "Undo Duplex" : "Pair Duplex Passes",
                    systemImage: document.canUndoDuplex ? "arrow.uturn.backward" : "rectangle.on.rectangle") {
-                document.applyDuplex()
+                if document.confirmImportedPair { confirmPair = true } else { document.applyDuplex() }
             }
             .disabled(!document.canApplyDuplex)
             .help(document.canUndoDuplex
@@ -1810,7 +2245,7 @@ private struct WorkspaceView: View {
             }
 
             Divider().frame(height: 14)
-            MCPStatusButton(localMCP: localMCP)
+            AgentsStatusButton(localMCP: localMCP)
                 .controlSize(.small)
                 .fixedSize()
         }
@@ -1820,6 +2255,7 @@ private struct WorkspaceView: View {
     }
 
     private var status: String {
+        if document.hasPendingCameraImport { return "iPhone or iPad capture received. Waiting to add it…" }
         if scanner.isBusy { return scanner.status }
         if document.preparingShare { return "Preparing PDF to share…" }
         if document.exportingSelection { return "Exporting selected pages…" }
@@ -1998,14 +2434,14 @@ private struct PDFNameEditor: View {
 private struct SharePDFButton: NSViewRepresentable {
     @Environment(\.isEnabled) private var isEnabled
     let isPreparing: Bool
+    let release: @MainActor (URL) -> Void
     let prepare: @MainActor () async -> URL?
 
     func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(title: "Share PDF…", target: context.coordinator, action: #selector(Coordinator.share(_:)))
-        button.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
-        button.imagePosition = .imageOnly
-        button.isBordered = false
-        button.toolTip = "Share the current document as a PDF"
+        let button = NSButton(title: "Share", target: context.coordinator, action: #selector(Coordinator.share(_:)))
+        button.image = ScanDeskStyle.toolbarImage("square.and.arrow.up")
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .rounded
         return button
     }
 
@@ -2013,14 +2449,22 @@ private struct SharePDFButton: NSViewRepresentable {
         button.setAccessibilityLabel(isPreparing ? "Preparing PDF…" : "Share PDF…")
         button.isEnabled = isEnabled
         context.coordinator.prepare = prepare
+        context.coordinator.release = release
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     @MainActor
-    final class Coordinator: NSObject, NSSharingServicePickerDelegate {
+    final class Coordinator: NSObject, @preconcurrency NSSharingServicePickerDelegate {
         var prepare: (@MainActor () async -> URL?)?
+        var release: (@MainActor (URL) -> Void)?
+        private var attachments: [ObjectIdentifier: URL] = [:]
         private var picker: NSSharingServicePicker?
+
+        func sharingServicePicker(_ sharingServicePicker: NSSharingServicePicker, didChoose service: NSSharingService?) {
+            if let url = attachments.removeValue(forKey: ObjectIdentifier(sharingServicePicker)), service == nil { release?(url) }
+            if picker === sharingServicePicker { picker = nil }
+        }
 
         @objc func share(_ button: NSButton) {
             guard let prepare else { return }
@@ -2028,6 +2472,7 @@ private struct SharePDFButton: NSViewRepresentable {
                 guard let url = await prepare(), let self, let button, button.window != nil else { return }
                 let picker = NSSharingServicePicker(items: [url as NSURL])
                 picker.delegate = self
+                attachments[ObjectIdentifier(picker)] = url
                 self.picker = picker
                 picker.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             }

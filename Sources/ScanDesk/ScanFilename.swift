@@ -1,6 +1,6 @@
 import Foundation
 
-struct ScanFilename {
+struct ScanFilename: Codable {
     enum Pattern: String, CaseIterable, Codable {
         case name, dateThenName, nameThenDate, timestamp, custom
 

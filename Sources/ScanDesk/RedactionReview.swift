@@ -2,8 +2,8 @@ import ScanDeskBridge
 import SwiftUI
 import Vision
 
-struct RedactionReview: Identifiable, Sendable {
-    struct Item: Identifiable, Sendable {
+struct RedactionReview: Identifiable, Codable, Sendable {
+    struct Item: Identifiable, Codable, Sendable {
         let page: DocumentPage
         let pageNumber: Int
         let text: String
@@ -12,7 +12,7 @@ struct RedactionReview: Identifiable, Sendable {
         var id: UUID { mark.id }
     }
 
-    let id = UUID()
+    private(set) var id = UUID()
     let clientName: String
     let items: [Item]
     let unmatched: [RedactionTarget]

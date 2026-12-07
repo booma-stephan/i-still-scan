@@ -2,11 +2,11 @@ import AppKit
 import ScanDeskBridge
 import SwiftUI
 
-struct MCPStatusButton: View {
+struct AgentsStatusButton: View {
     static let windowID = "local-mcp"
 
     @ObservedObject var localMCP: LocalMCP
-    var title: LocalizedStringKey = "MCP"
+    var title: LocalizedStringKey = "Agents"
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -14,7 +14,7 @@ struct MCPStatusButton: View {
             openWindow(id: Self.windowID)
         } label: {
             HStack(spacing: ScanDeskStyle.tight) {
-                MCPStatusDot(state: localMCP.connectionState)
+                AgentStatusDot(state: localMCP.connectionState)
                 Text(title)
             }
         }
@@ -23,7 +23,7 @@ struct MCPStatusButton: View {
     }
 }
 
-struct MCPDashboard: View {
+struct AgentsDashboard: View {
     private enum Section: String, CaseIterable {
         case activity = "Activity"
         case setup = "Setup"
@@ -36,6 +36,9 @@ struct MCPDashboard: View {
 
     @State private var section: Section = .activity
     @State private var guide: MCPSetupGuide = .codex
+    @State private var clientLabel = ""
+    @State private var scopes = Set<LocalMCP.Scope>()
+    @State private var newToken: String?
     @State private var copied = false
     @State private var confirmClear = false
 
@@ -43,14 +46,14 @@ struct MCPDashboard: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
                 HStack {
-                    Text("Local MCP").font(.title2.weight(.semibold))
+                    Text("Agents").font(.title2.weight(.semibold))
                     Spacer()
-                    MCPStatusDot(state: localMCP.connectionState)
+                    AgentStatusDot(state: localMCP.connectionState)
                     Text(localMCP.connectionState.label)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                Picker("MCP section", selection: $section) {
+                Picker("Agents section", selection: $section) {
                     ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
@@ -69,7 +72,7 @@ struct MCPDashboard: View {
             .defaultScrollAnchor(.top)
         }
         .background(ScanDeskStyle.window)
-        .confirmationDialog("Clear MCP history?", isPresented: $confirmClear, titleVisibility: .visible) {
+        .confirmationDialog("Clear agent history?", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("Clear History", role: .destructive) { localMCP.clearActivity() }
             Button("Cancel", role: .cancel) {}
         }
@@ -79,7 +82,7 @@ struct MCPDashboard: View {
         VStack(alignment: .leading, spacing: ScanDeskStyle.standard) {
             if !localMCP.clients.isEmpty {
                 VStack(alignment: .leading, spacing: ScanDeskStyle.tight) {
-                    Text("Connected clients").font(ScanDeskStyle.heading)
+                    Text("Connected agents").font(ScanDeskStyle.heading)
                     ForEach(localMCP.clients) { client in
                         Text(client.name).lineLimit(1).help(client.name)
                     }
@@ -91,10 +94,10 @@ struct MCPDashboard: View {
                 VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
                     Text("No tool calls yet").font(ScanDeskStyle.heading)
                     if localMCP.clients.isEmpty {
-                        Text("Connect a client to see its tool calls here.").foregroundStyle(.secondary)
+                        Text("Connect an agent to see its tool calls here.").foregroundStyle(.secondary)
                         Button("Open Setup") { section = .setup }
                     } else {
-                        Text("Run the status tool from a connected client to check the connection.")
+                        Text("Run the status tool from a connected agent to check the connection.")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -136,8 +139,8 @@ struct MCPDashboard: View {
     private var setup: some View {
         VStack(alignment: .leading, spacing: ScanDeskStyle.standard) {
             VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
-                Toggle("Enable Local MCP", isOn: $enabled)
-                Text("Local clients can read the open queue, suggest names or redactions for review, and request scans or exports while Scan Desk is open.")
+                Toggle("Enable Agent Connections", isOn: $enabled)
+                Text("Connect tools like Codex or Claude to request scans, read page text, suggest names or redactions, and export PDFs using the permissions you grant.")
                     .font(.callout).foregroundStyle(.secondary)
                 if let error = localMCP.error {
                     Text(error).font(.callout).foregroundStyle(.secondary)
@@ -145,10 +148,42 @@ struct MCPDashboard: View {
                 }
             }
             Divider()
+            VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
+                Text("Agent permissions").font(ScanDeskStyle.heading)
+                ForEach(localMCP.grants) { grant in
+                    HStack {
+                        Text(grant.name)
+                        Spacer()
+                        Button("Revoke") { localMCP.revoke(grant.id); newToken = nil }
+                    }
+                    Text(grant.scopes.isEmpty ? "Status only" : grant.scopes.map(\.rawValue).sorted().joined(separator: " · "))
+                        .font(.caption)
+                }
+                TextField("Agent name", text: $clientLabel)
+                ForEach(LocalMCP.Scope.allCases, id: \.self) { scope in
+                    Toggle(scope.rawValue, isOn: Binding(get: { scopes.contains(scope) }, set: { allowed in
+                        if allowed { scopes.insert(scope) } else { scopes.remove(scope) }
+                    }))
+                }
+                Button("Create Pairing Token") {
+                    newToken = localMCP.pair(name: clientLabel, scopes: scopes)
+                    clientLabel = ""
+                    scopes = []
+                }
+                .disabled(clientLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || localMCP.grants.count >= 16)
+                if let newToken {
+                    Text("Add SCAN_DESK_PAIRING_TOKEN to this server’s environment in your MCP client, paste the token as its value, then restart the connection.")
+                    Text(newToken).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    Button("Hide Token") { self.newToken = nil }
+                }
+                Text("Text access lets the agent read each open document. Revoking a token stops further calls. A job already dispatched may finish.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
 
             VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
-                Text("Connect a client").font(ScanDeskStyle.heading)
-                Picker("Client", selection: $guide) {
+                Text("Connect an agent").font(ScanDeskStyle.heading)
+                Picker("Agent app", selection: $guide) {
                     ForEach(MCPSetupGuide.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 Text(guide.instructions).font(.callout)
@@ -167,7 +202,7 @@ struct MCPDashboard: View {
                         copied = NSPasteboard.general.setString(snippet, forType: .string)
                     }
                 } else {
-                    Text("This copy of Scan Desk is missing the MCP executable.")
+                    Text("This copy of I Still Scan is missing the agent connection helper.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -175,7 +210,7 @@ struct MCPDashboard: View {
 
             VStack(alignment: .leading, spacing: ScanDeskStyle.compact) {
                 Text("Export folder").font(ScanDeskStyle.heading)
-                Text(exportFolder.isEmpty ? "Choose where MCP exports should be saved." : exportFolder)
+                Text(exportFolder.isEmpty ? "Choose where agents save exported PDFs." : exportFolder)
                     .font(.callout).foregroundStyle(.secondary)
                     .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 HStack {
@@ -195,7 +230,7 @@ struct MCPDashboard: View {
     private func chooseExportFolder() async {
         let parent = NSApp.keyWindow
         let picker = NSOpenPanel()
-        picker.title = "Choose an MCP export folder"
+        picker.title = "Choose an export folder for agents"
         picker.canChooseDirectories = true
         picker.canChooseFiles = false
         picker.canCreateDirectories = true
@@ -210,7 +245,7 @@ struct MCPDashboard: View {
     }
 }
 
-private struct MCPStatusDot: View {
+private struct AgentStatusDot: View {
     let state: LocalMCP.ConnectionState
 
     var body: some View {
@@ -224,10 +259,10 @@ private struct MCPStatusDot: View {
 private extension LocalMCP.ConnectionState {
     var label: String {
         switch self {
-        case .off: "MCP is off"
-        case .waiting: "Waiting for a client"
-        case .connected(let count): count == 1 ? "1 client connected" : "\(count) clients connected"
-        case .unavailable: "MCP unavailable"
+        case .off: "Agent connections are off"
+        case .waiting: "Waiting for an agent"
+        case .connected(let count): count == 1 ? "1 agent connected" : "\(count) agents connected"
+        case .unavailable: "Agent connections unavailable"
         }
     }
 
@@ -275,13 +310,13 @@ private enum MCPSetupGuide: String, CaseIterable {
     var instructions: String {
         switch self {
         case .codex:
-            "In Codex, open Settings → MCP servers → Add server. Name it scan-desk, choose STDIO, and paste the command path below. Save and restart."
+            "In Codex, open Settings → MCP servers. Use i-still-scan as the server name, choose STDIO, and paste the command path below. If you have a scan-desk entry, update it and keep its pairing token. Save and restart."
         case .claudeDesktop:
-            "In Claude Desktop, open Settings → Developer → Edit Config. Merge the scan-desk entry into mcpServers, then restart Claude Desktop."
+            "In Claude Desktop, open Settings → Developer → Edit Config. Merge i-still-scan into mcpServers, then restart Claude Desktop."
         case .claudeCode:
             "Run this command in Terminal, then open a Claude Code session and use /mcp to check the connection."
         case .other:
-            "Add a local STDIO server named scan-desk. Use the command path below and leave its arguments empty."
+            "Add a local STDIO server named i-still-scan. Use the command path below and leave its arguments empty."
         }
     }
 
@@ -292,12 +327,12 @@ private enum MCPSetupGuide: String, CaseIterable {
         case .codex, .other:
             return path
         case .claudeDesktop:
-            let config = ["mcpServers": ["scan-desk": ["command": path]]]
+            let config = ["mcpServers": ["i-still-scan": ["command": path]]]
             let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .withoutEscapingSlashes])
             return data.map { String(decoding: $0, as: UTF8.self) }
         case .claudeCode:
             let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            return "claude mcp add --scope user --transport stdio scan-desk -- \(quoted)"
+            return "claude mcp add --scope user --transport stdio i-still-scan -- \(quoted)"
         }
     }
 

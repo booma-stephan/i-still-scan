@@ -11,6 +11,13 @@ enum ScanDeskStyle {
     static let standard: CGFloat = 16
     static let roomy: CGFloat = 22
     static let thumbnailRadius: CGFloat = 4
+    static let toolbarIconWidth: CGFloat = 36
+    static let toolbarIconHeight: CGFloat = 30
+
+    static func toolbarImage(_ symbol: String) -> NSImage? {
+        NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 17, weight: .regular))
+    }
 
     static let window = Color(nsColor: .windowBackgroundColor)
     static let panel = Color(nsColor: .controlBackgroundColor)

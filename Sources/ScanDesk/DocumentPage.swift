@@ -5,10 +5,10 @@ import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
-struct DocumentPage: Identifiable, Sendable {
-    enum Content: Sendable { case pdf(Int), image(Int) }
+struct DocumentPage: Identifiable, Codable, Sendable {
+    enum Content: Sendable, Codable { case pdf(Int), image(Int) }
 
-    let id = UUID()
+    private(set) var id = UUID()
     let file: URL
     let name: String
     let content: Content
@@ -37,14 +37,23 @@ struct DocumentPage: Identifiable, Sendable {
         return false
     }
 
-    static func pages(at url: URL, name: String, scannerDPI: Int? = nil) throws -> [Self] {
+    static func pages(at url: URL, name: String, scannerDPI: Int? = nil, pageLimit: Int = DocumentImport.maxPages) throws -> [Self] {
         let contents: [Content]
         if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
            CGImageSourceGetType(source) as String? != UTType.pdf.identifier,
            CGImageSourceGetCount(source) > 0 {
-            contents = (0..<CGImageSourceGetCount(source)).map(Content.image)
+            let count = CGImageSourceGetCount(source)
+            guard count <= pageLimit else { throw DocumentImport.Limit("A document can contain up to 5,000 pages.") }
+            contents = try (0..<count).map { frame in
+                try Task.checkCancellation()
+                let properties = CGImageSourceCopyPropertiesAtIndex(source, frame, nil) as? [CFString: Any]
+                guard let w = properties?[kCGImagePropertyPixelWidth] as? Int, let h = properties?[kCGImagePropertyPixelHeight] as? Int,
+                      w > 0, h > 0, w <= 150_000_000 / h else { throw DocumentImport.Limit("An image exceeds the 150 megapixel limit.") }
+                return .image(frame)
+            }
         } else if let document = CGPDFDocument(url as CFURL) {
             guard document.isUnlocked else { throw ScanDeskError.lockedPDF(name) }
+            guard document.numberOfPages <= pageLimit else { throw DocumentImport.Limit("A document can contain up to 5,000 pages.") }
             contents = (0..<document.numberOfPages).map { .pdf($0 + 1) }
         } else {
             throw ScanDeskError.unreadable(name)
@@ -55,7 +64,8 @@ struct DocumentPage: Identifiable, Sendable {
             return nil
         }
         let quartz = pdf == nil ? nil : CGPDFDocument(url as CFURL)
-        return contents.enumerated().map { index, content in
+        return try contents.enumerated().map { index, content in
+            try Task.checkCancellation()
             let title = contents.count > 1 ? "\(name) · \(index + 1)" : name
             let notes: [PageMarkup]
             if let pdfPage = pdf?.page(at: index), let quartzPage = quartz?.page(at: index + 1) {
@@ -155,17 +165,20 @@ struct DocumentPage: Identifiable, Sendable {
         return image
     }
 
+    private actor PreviewRenderer {
+        static let thumbnail = PreviewRenderer()
+        static let document = PreviewRenderer()
+
+        func image(for page: DocumentPage, maxPixels: Int) -> CGImage? {
+            guard !Task.isCancelled else { return nil }
+            if page.markup.isEmpty { return try? page.render(maxPixels: maxPixels) }
+            return try? page.markupPreview(maxPixels: maxPixels, includeMarkup: true).image
+        }
+    }
+
     func renderPreview(maxPixels: Int, priority: TaskPriority) async -> CGImage? {
-        let renderTask = Task.detached(priority: priority) {
-            guard !Task.isCancelled else { return nil as CGImage? }
-            if markup.isEmpty { return try? render(maxPixels: maxPixels) }
-            return try? markupPreview(maxPixels: maxPixels, includeMarkup: true).image
-        }
-        return await withTaskCancellationHandler {
-            await renderTask.value
-        } onCancel: {
-            renderTask.cancel()
-        }
+        let renderer = maxPixels <= 512 ? PreviewRenderer.thumbnail : PreviewRenderer.document
+        return await renderer.image(for: self, maxPixels: maxPixels)
     }
 
     func markupPreview(maxPixels: Int, includeMarkup: Bool = false) throws -> (image: CGImage, layout: PageMarkupLayout) {

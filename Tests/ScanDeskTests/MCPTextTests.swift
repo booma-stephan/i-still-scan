@@ -223,10 +223,16 @@ final class MCPTextTests: XCTestCase {
             """)
         }
         func script(_ body: String) throws {
+            OCRProcessPolicy.instrumentationFiles.withLock { $0.formUnion([invocations]) }
             try ("#!/bin/sh\n" + body + "\n").write(to: engine, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engine.path)
         }
         func invocationCount() throws -> Int { try String(contentsOf: invocations, encoding: .utf8).split(separator: "\n").count }
-        func remove() { try? FileManager.default.removeItem(at: directory) }
+        func remove() {
+            OCRProcessPolicy.instrumentationFiles.withLock { signals in
+                signals = signals.filter { $0.deletingLastPathComponent() != directory }
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 }
