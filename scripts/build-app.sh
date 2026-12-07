@@ -61,9 +61,8 @@ codesign "${signing_flags[@]}" "$app"
 codesign --verify --deep --strict "$app"
 printf '\n%s\n' "$app"
 if $create_disk_image; then
-    ln -s /Applications "$release_dir/disk-image/Applications"
     dmg="$release_dir/I-Still-Scan.dmg"
-    hdiutil create -quiet -volname "I Still Scan" -srcfolder "$release_dir/disk-image" -format UDZO "$dmg"
+    bash ./scripts/create-install-dmg.sh "$app" "$dmg"
     if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
         codesign --sign "$MACOS_SIGNING_IDENTITY" --timestamp "$dmg"
     fi

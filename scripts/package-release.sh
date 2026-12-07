@@ -82,8 +82,7 @@ if [[ "$mode" == dmg ]]; then
     dmg="$stage/$name"
     [[ ! -e "$distribution/$name" && ! -e "$distribution/$name.sha256" ]] || fail 'A DMG or checksum already exists for this version.'
     SCAN_DESK_APP_OUTPUT="$app" MACOS_SIGNING_IDENTITY="$DEVELOPER_ID_APPLICATION" ./scripts/build-app.sh --bundled-indra-app
-    ln -s /Applications "$disk_root/Applications"
-    hdiutil create -quiet -volname 'I Still Scan' -srcfolder "$disk_root" -format UDZO "$dmg"
+    bash ./scripts/create-install-dmg.sh "$app" "$dmg"
     codesign --sign "$DEVELOPER_ID_APPLICATION" --timestamp "$dmg"
     codesign --verify --strict "$dmg"
     notarize "$dmg"
