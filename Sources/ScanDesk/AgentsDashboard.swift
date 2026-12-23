@@ -156,9 +156,16 @@ struct AgentsDashboard: View {
                         Spacer()
                         Button("Revoke") { localMCP.revoke(grant.id); newToken = nil }
                     }
-                    Text(grant.scopes.isEmpty ? "Status only" : grant.scopes.map(\.rawValue).sorted().joined(separator: " · "))
-                        .font(.caption)
+                    ForEach(LocalMCP.Scope.allCases, id: \.self) { scope in
+                        Toggle(scope.rawValue, isOn: Binding(
+                            get: { grant.scopes.contains(scope) },
+                            set: { localMCP.setScope(scope, allowed: $0, for: grant.id) }
+                        ))
+                        .font(.callout)
+                    }
+                    Divider()
                 }
+                Text("Pair a new agent").font(.callout.weight(.semibold))
                 TextField("Agent name", text: $clientLabel)
                 ForEach(LocalMCP.Scope.allCases, id: \.self) { scope in
                     Toggle(scope.rawValue, isOn: Binding(get: { scopes.contains(scope) }, set: { allowed in

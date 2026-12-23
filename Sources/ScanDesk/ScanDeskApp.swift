@@ -1205,7 +1205,9 @@ final class ScanDocument: ObservableObject {
         compression: PDFExport.Compression, flattenMarkup: Bool = true, operation: PDFOperation
     ) async -> PDFExport.Result? {
         guard let workspace else { pdfOperation = nil; return nil }
+        // Some of the pages: leave the whole document's preview, saved state and text job alone.
         let selectionOnly = operation == .selectionExport
+            || (operation == .mcpExport && queuedPages.map(\.id) != pages.map(\.id))
         let key = PDFCacheKey(pages: queuedPages.map(\.version), indra: indra,
                               compression: compression, flattenMarkup: flattenMarkup)
         let previous = cachedPDF
@@ -1293,6 +1295,11 @@ final class ScanDocument: ObservableObject {
                 let size = ByteCountFormatter.string(fromByteCount: result.fileSize, countStyle: .file)
                 message = "Saved \(count) selected \(count == 1 ? "page" : "pages") to \(destination.lastPathComponent) (\(size))."
                 if result.ocrPages > 0, result.recognizedLines == 0 { message += " Indra found no text." }
+                if operation == .mcpExport {
+                    mcpExport?.state = .completed
+                    mcpExport?.message = message
+                    mcpExport?.path = destination.path
+                }
                 return result
             }
             cachedPDF = prepared
@@ -1385,6 +1392,12 @@ final class ScanDocument: ObservableObject {
         switch request.command {
         case .startScan:
             guard scanner.selectedID != nil else { return ScanReply(error: "Select a scanner in I Still Scan.") }
+            if let source = request.paperSource.map(ScanSource.init) {
+                guard scanner.offers(source) != false else {
+                    return ScanReply(error: "This scanner does not offer \(source.rawValue) as a paper source.")
+                }
+                scanner.source = source
+            }
             let job = ScanJob()
             guard startScan(using: scanner, job: job) else { return ScanReply(error: scanner.status) }
             return ScanReply(job: job)
@@ -1581,6 +1594,13 @@ final class ScanDocument: ObservableObject {
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             return ScanReply(error: "A file with that name already exists in the export folder.")
         }
+        var selected = pages
+        if let numbers = request.pages {
+            guard !numbers.isEmpty, Set(numbers).count == numbers.count, numbers.allSatisfy({ (1...pages.count).contains($0) }) else {
+                return ScanReply(error: "Choose each page once, from 1 to \(pages.count).")
+            }
+            selected = numbers.map { pages[$0 - 1] }
+        }
         let job = ScanJob()
         guard let compression = PDFExport.Compression(rawValue: request.compression ?? "balanced") else {
             return ScanReply(error: "Compression must be none, light, balanced or strong.")
@@ -1589,7 +1609,7 @@ final class ScanDocument: ObservableObject {
         pdfOperation = .mcpExport
         Task {
             _ = await preparePDF(
-                pages, to: destination, indra: searchable ? indra : nil, compression: compression,
+                selected, to: destination, indra: searchable ? indra : nil, compression: compression,
                 flattenMarkup: request.flattenMarkup ?? true, operation: .mcpExport
             )
         }

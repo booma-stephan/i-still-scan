@@ -36,7 +36,7 @@ final class LocalMCP: ObservableObject {
         let id: UUID
         let name: String
         let digest: Data
-        let scopes: Set<Scope>
+        var scopes: Set<Scope>
     }
 
     @Published private(set) var grants: [Grant]
@@ -51,6 +51,13 @@ final class LocalMCP: ObservableObject {
                             digest: Data(SHA256.hash(data: Data(token.utf8))), scopes: scopes))
         saveGrants()
         return token
+    }
+
+    /// Applies to the agent's next call. Its token stays the same.
+    func setScope(_ scope: Scope, allowed: Bool, for id: UUID) {
+        guard let index = grants.firstIndex(where: { $0.id == id }) else { return }
+        if allowed { grants[index].scopes.insert(scope) } else { grants[index].scopes.remove(scope) }
+        saveGrants()
     }
 
     func revoke(_ id: UUID) {
@@ -100,7 +107,7 @@ final class LocalMCP: ObservableObject {
             var reply: ScanReply
             var owned = jobs[grant.id] ?? []
             if let scope, !grant.scopes.contains(scope) {
-                reply = ScanReply(error: "This tool requires ‘\(scope.rawValue)’. Pair this agent with that permission in I Still Scan → Agents → Setup.")
+                reply = ScanReply(error: "This tool requires ‘\(scope.rawValue)’. Ask the user to turn it on for “\(grant.name)” in I Still Scan → Agents → Setup, then retry. No new token is needed.")
             } else if let id = request.jobID, !owned.contains(id) {
                 reply = ScanReply(error: "This job is unavailable to this client.")
             } else {
@@ -239,6 +246,13 @@ final class LocalMCP: ObservableObject {
         let name = MCPClientIdentity(name: request.client?.name ?? "").name
         let entry = MCPActivity(id: UUID(), timestamp: .now, clientName: name,
                                 command: request.command, outcome: outcome)
+        // Agents poll status about once a second. Keep one entry per run so polling cannot push out real work.
+        if request.command == .status, outcome == .completed, let latest = activity.first,
+           latest.command == .status, latest.outcome == .completed, latest.clientName == name {
+            activity[0] = entry
+            if let saved = try? JSONEncoder().encode(activity) { defaults.set(saved, forKey: Self.activityKey) }
+            return
+        }
         if activity.count >= Self.historyLimit, let oldest = activity.last {
             pendingActivity = pendingActivity.filter { $0.value != oldest.id }
         }

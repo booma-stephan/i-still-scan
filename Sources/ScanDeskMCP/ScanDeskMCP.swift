@@ -8,7 +8,7 @@ struct ScanDeskMCP {
         let session = MCPBridgeSession()
         let server = Server(
             name: "I Still Scan",
-            version: "0.1.0",
+            version: "0.1.1",
             instructions: """
                 Open I Still Scan and turn on Agent Connections in Agents → Setup. Check status before operating the scanner.
                 For manual duplex, wait for the user to confirm the paper has been flipped before starting
@@ -45,16 +45,20 @@ struct ScanDeskMCP {
 
     private static let tools: [Tool] = [
         tool(.status, description: "Show scanner status, queue size, duplex pairing availability and the latest jobs.", readOnly: true),
-        tool(.startScan, description: "Start one scan pass with the settings currently selected in I Still Scan. Returns a job ID."),
+        tool(
+            .startScan, description: "Start one scan pass and add its pages to the queue. Returns a job ID. Uses the settings selected in I Still Scan unless source is given.",
+            properties: ["source": .object(["type": "string", "enum": .array(PaperSource.allCases.map { .string($0.rawValue) }), "description": "Where the paper is: flatbed (on the glass), feeder (document feeder) or automatic (scanner default). Changing it stays selected in the app and resets color mode, paper size and automatic duplex. If a scan returns no page, ask the user where the paper is."])]
+        ),
         tool(
             .cancelScan, description: "Cancel the active scan started by an agent. Pages already captured stay in the queue.",
             properties: ["jobID": .object(["type": "string", "format": "uuid"])], required: ["jobID"]
         ),
         tool(.pairDuplex, description: "Interleave the two most recent compatible one-sided passes using I Still Scan’s duplex order."),
         tool(
-            .exportPDF, description: "Export the page queue to the folder selected in the I Still Scan Agents panel. Returns a job ID. Existing files are preserved.",
+            .exportPDF, description: "Export the page queue, or only the given pages, to the folder selected in the I Still Scan Agents panel. To split a batch, export once per document. Returns a job ID. Existing files are preserved.",
             properties: [
                 "filename": .object(["type": "string", "description": "A filename ending in .pdf, with no directory components."]),
+                "pages": .object(["type": "array", "minItems": 1, "maxItems": 500, "uniqueItems": true, "items": .object(["type": "integer", "minimum": 1]), "description": "Page numbers to export, in this order. Omit to export every page."]),
                 "searchable": .object(["type": "boolean", "default": true, "description": "Use the configured Indra OCR engine."]),
                 "compression": .object(["type": "string", "enum": ["none", "light", "balanced", "strong"], "default": "balanced", "description": "Image compression: none, light (240 dpi), balanced (150 dpi), strong (110 dpi). Independent of the app’s last export choice."]),
                 "flattenMarkup": .object(["type": "boolean", "default": true, "description": "Flatten text boxes and visual signatures into the PDF page. Set false to keep them editable. Sticky notes remain clickable."])
@@ -118,18 +122,34 @@ struct ScanDeskMCP {
         request.client = client
         request.pairingToken = ProcessInfo.processInfo.environment["SCAN_DESK_PAIRING_TOKEN"]
         switch command {
+        case .startScan:
+            guard arguments.keys.allSatisfy({ $0 == "source" }) else { return failure("start_scan only takes an optional source.") }
+            if let value = arguments["source"] {
+                guard let source = value.stringValue.flatMap(PaperSource.init(rawValue:)) else {
+                    return failure("source must be automatic, flatbed or feeder.")
+                }
+                request.paperSource = source
+            }
         case .cancelScan:
             guard arguments.count == 1, let id = arguments["jobID"]?.stringValue, let uuid = UUID(uuidString: id) else {
                 return failure("Provide the jobID returned by start_scan.")
             }
             request.jobID = uuid
         case .exportPDF:
-            guard arguments.keys.allSatisfy({ ["filename", "searchable", "compression", "flattenMarkup"].contains($0) }),
+            guard arguments.keys.allSatisfy({ ["filename", "pages", "searchable", "compression", "flattenMarkup"].contains($0) }),
                   let filename = arguments["filename"]?.stringValue,
                   arguments["searchable"] == nil || arguments["searchable"]?.boolValue != nil,
                   arguments["flattenMarkup"] == nil || arguments["flattenMarkup"]?.boolValue != nil,
                   arguments["compression"] == nil || ["none", "light", "balanced", "strong"].contains(arguments["compression"]?.stringValue ?? "") else {
                 return failure("Provide a PDF filename, optional searchable and flattenMarkup booleans, and compression: none, light, balanced or strong.")
+            }
+            if let value = arguments["pages"] {
+                guard let list = value.arrayValue, (1...500).contains(list.count) else {
+                    return failure("pages must list between 1 and 500 page numbers.")
+                }
+                let numbers = list.compactMap(\.intValue)
+                guard numbers.count == list.count else { return failure("pages must contain whole page numbers.") }
+                request.pages = numbers
             }
             request.filename = filename
             request.searchable = arguments["searchable"]?.boolValue
