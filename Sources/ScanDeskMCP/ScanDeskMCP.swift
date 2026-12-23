@@ -8,7 +8,7 @@ struct ScanDeskMCP {
         let session = MCPBridgeSession()
         let server = Server(
             name: "I Still Scan",
-            version: "0.1.1",
+            version: "0.1.2",
             instructions: """
                 Open I Still Scan and turn on Agent Connections in Agents → Setup. Check status before operating the scanner.
                 For manual duplex, wait for the user to confirm the paper has been flipped before starting
