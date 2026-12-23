@@ -2,6 +2,7 @@ import Foundation
 import ImageCaptureCore
 import ImageIO
 import OSLog
+import ScanDeskBridge
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,6 +12,14 @@ enum ScanSource: String, CaseIterable, Identifiable {
     case feeder = "Document feeder"
 
     var id: Self { self }
+
+    init(_ source: PaperSource) {
+        switch source {
+        case .automatic: self = .automatic
+        case .flatbed: self = .flatbed
+        case .feeder: self = .feeder
+        }
+    }
 
     var unit: ICScannerFunctionalUnitType? {
         switch self {
@@ -125,6 +134,11 @@ final class ScannerController: NSObject, ObservableObject {
     private var deliveryWatch: Task<Void, Never>?
     private var started = false
     private var cancelRequested = false
+
+    /// Nil until the scanner has reported what it offers.
+    func offers(_ source: ScanSource) -> Bool? {
+        selectedID.flatMap { sourcesByDevice[$0] }?.contains(source)
+    }
 
     func startBrowsing() {
         guard !started else { return }

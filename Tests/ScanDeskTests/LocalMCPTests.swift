@@ -58,12 +58,56 @@ final class LocalMCPTests: XCTestCase {
     }
 
     @MainActor
+    func testStatusPollingKeepsEarlierCallsInHistory() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = LocalMCP(defaults: defaults)
+        local.record(.init(command: .startScan), reply: .init(error: "No permission"))
+        for _ in 0..<150 { local.record(.init(command: .status), reply: .init()) }
+        XCTAssertEqual(local.activity.map(\.command), [.status, .startScan])
+        local.record(.init(command: .status), reply: .init(error: "failed"))
+        XCTAssertEqual(local.activity.count, 3)
+    }
+
+    @MainActor
+    func testChangingPermissionsKeepsTheTokenAndPersists() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = LocalMCP(defaults: defaults)
+        let token = try XCTUnwrap(local.pair(name: "Codex", scopes: [.text]))
+        let id = try XCTUnwrap(local.grants.first?.id)
+        func scan(_ mcp: LocalMCP) -> ScanReply {
+            var request = ScanRequest(command: .startScan)
+            request.pairingToken = token
+            return mcp.dispatch(.tool(request)) { _ in ScanReply(message: "started") }
+        }
+        XCTAssertTrue(try XCTUnwrap(scan(local).error).contains("Codex"))
+        local.setScope(.scan, allowed: true, for: id)
+        XCTAssertNil(scan(local).error)
+        XCTAssertEqual(LocalMCP(defaults: defaults).grants.first?.scopes, [.text, .scan])
+        local.setScope(.scan, allowed: false, for: id)
+        XCTAssertNotNil(scan(local).error)
+    }
+
+    func testMismatchNamesTheCommandOfTheOpenApp() {
+        let open = URL(fileURLWithPath: "/Applications/I Still Scan.app/Contents/MacOS/ScanDesk")
+        let other = URL(fileURLWithPath: "/tmp/build/I Still Scan.app/Contents/MacOS/scandesk-mcp")
+        let own = URL(fileURLWithPath: "/Applications/I Still Scan.app/Contents/MacOS/scandesk-mcp")
+        let different = BridgeSocket.mismatchMessage(running: open, helper: other)
+        XCTAssertTrue(different.contains("set the command to \(own.path)"))
+        XCTAssertTrue(different.contains(other.path))
+        XCTAssertTrue(BridgeSocket.mismatchMessage(running: open, helper: own).contains("Quit and reopen"))
+    }
+
+    @MainActor
     func testActivityRetainsMetadataAcrossLaunchesAndKeepsTheNewestHundred() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let local = LocalMCP(defaults: defaults)
-        for _ in 0..<101 { local.record(.init(command: .status), reply: .init()) }
+        for _ in 0..<101 { local.record(.init(command: .pairDuplex), reply: .init()) }
 
         var export = ScanRequest(command: .exportPDF, filename: "private-name.pdf")
         export.client = MCPClientIdentity(name: "Test\nClient")

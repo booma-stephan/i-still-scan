@@ -13,6 +13,10 @@ public enum ScanCommand: String, Codable, Sendable {
     case suggestRedactions = "suggest_redactions"
 }
 
+public enum PaperSource: String, Codable, CaseIterable, Sendable {
+    case automatic, flatbed, feeder
+}
+
 public struct RedactionTarget: Codable, Hashable, Sendable {
     public let page: Int
     public let text: String
@@ -33,6 +37,9 @@ public struct ScanRequest: Codable, Sendable {
     public var page: Int?
     public var offset: Int?
     public var redactionTargets: [RedactionTarget]?
+    /// Page numbers to export, in order. All pages when nil.
+    public var pages: [Int]?
+    public var paperSource: PaperSource?
     public var pairingToken: String?
     public var client: MCPClientIdentity?
 
@@ -221,9 +228,40 @@ public enum BridgeSocket {
             }
             throw posixError()
         }
-        try verifyPeer(descriptor, sibling: "ScanDesk")
+        // A mismatched app hangs up at once, which also hides its process, so look it up first.
+        let running = peerExecutable(descriptor)
+        do {
+            try verifyPeer(descriptor, sibling: "ScanDesk")
+        } catch let error as POSIXError where error.code == .EACCES {
+            return ScanReply(error: mismatchMessage(running: running, helper: Bundle.main.executableURL))
+        }
         try write(request, to: descriptor)
         return try read(ScanReply.self, from: descriptor)
+    }
+
+    /// The helper only talks to the app it was shipped with, so a second copy of the app needs its own command path.
+    public static func mismatchMessage(running: URL?, helper: URL?) -> String {
+        let own = helper.map { " This connection uses \($0.path)." } ?? ""
+        guard let running else {
+            return "The open I Still Scan is a different copy from the one this connection belongs to.\(own) Quit it and open the matching copy, or update the command in the MCP client."
+        }
+        let expected = running.deletingLastPathComponent().appendingPathComponent("scandesk-mcp")
+        if let helper, helper.resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path {
+            return "I Still Scan was updated while it was open. Quit and reopen it, then restart this MCP connection."
+        }
+        return "The open I Still Scan is a different copy from the one this connection belongs to.\(own) In the MCP client, set the command to \(expected.path) and restart the connection, or quit that copy and open the matching one."
+    }
+
+    private static func peerExecutable(_ descriptor: Int32) -> URL? {
+        var user: uid_t = 0
+        var group: gid_t = 0
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard getpeereid(descriptor, &user, &group) == 0, user == geteuid(),
+              getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0,
+              proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+        return URL(fileURLWithPath: String(cString: path))
     }
 
     public static func directory() throws -> URL {
