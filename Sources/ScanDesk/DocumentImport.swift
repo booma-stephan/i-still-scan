@@ -48,7 +48,7 @@ enum DocumentImport {
         let url: URL
         let byteCount: Int64
         init(_ source: URL, remaining: Int64) throws {
-            url = FileManager.default.temporaryDirectory.appendingPathComponent("scandesk-camera-" + UUID().uuidString)
+            url = TemporaryFiles.url(.camera)
             byteCount = try Input.file(source).write(to: url, remaining: remaining)
         }
         deinit { try? FileManager.default.removeItem(at: url) }

@@ -105,7 +105,7 @@ enum PDFExport {
     ) throws -> Result {
         try Task.checkCancellation()
         let files = FileManager.default
-        let staging = files.temporaryDirectory.appendingPathComponent("scandesk-export-\(UUID().uuidString)")
+        let staging = TemporaryFiles.url(.export)
         try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: staging) }
 
@@ -180,7 +180,7 @@ enum PDFExport {
     ) throws -> Recognition {
         try Task.checkCancellation()
         let files = FileManager.default
-        let staging = files.temporaryDirectory.appendingPathComponent("scandesk-ocr-\(UUID().uuidString)")
+        let staging = TemporaryFiles.url(.ocr)
         try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: staging) }
         progress(.preparingOCR)
