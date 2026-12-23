@@ -92,6 +92,7 @@ struct ScanDeskApp: App {
                     }
                     Link("Indra OCR license", destination: URL(string: "https://github.com/datalab-to/indra#license")!)
                 }
+                ScanStorageSettings(document: document)
                 SavedSignatureSettings(store: signatures)
                 Section("Agents") {
                     AgentsStatusButton(localMCP: localMCP, title: "Open Agents…")
@@ -182,7 +183,12 @@ private final class WorkspaceDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let document else { return .terminateNow }
-        if document.canCloseWorkspace() { return .terminateNow }
+        if document.canCloseWorkspace() {
+            // Don't hold up a logout, restart or shutdown with a question. The scans stay.
+            let systemIsQuitting = NSAppleEventManager.shared().currentAppleEvent?
+                .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
+            return systemIsQuitting || ExportedScansPolicy.resolveOnQuit(document) ? .terminateNow : .terminateCancel
+        }
         let alert = NSAlert()
         alert.messageText = "Keep I Still Scan open?"
         alert.informativeText = document.errorMessage ?? "A document operation is still running. Quitting now restores only the last saved draft."
@@ -329,6 +335,11 @@ final class ScanDocument: ObservableObject {
     var recognizingPageIDs: Set<UUID> { Set(pendingBackgroundOCR.keys) }
 
     private var draftStore: DraftStore?
+    private var savedCopies: [(url: URL, byteCount: Int64, pages: [DocumentPage.Version])] = []
+    private var maintenance: Task<Void, Never>?
+    @Published private(set) var damagedDrafts: [URL] = []
+    /// Set when this launch had to move an unreadable document aside.
+    @Published var newlyDamagedDraft: URL?
     private var importWorker: Task<DocumentImport.Result, Error>?
     private var cameraImportTask: Task<Void, Never>?
     private var importedPairNeedsConfirmation: Bool { duplexOrder.includesImports && !duplexOrder.canUndo }
@@ -344,7 +355,12 @@ final class ScanDocument: ObservableObject {
         do {
             if let recoveryDirectory {
                 let store = try DraftStore(directory: recoveryDirectory)
-                let snapshot = try store.read()
+                let snapshot: DraftStore.Snapshot?
+                do { snapshot = try store.read() } catch {
+                    newlyDamagedDraft = try store.setAsideDamagedDraft()
+                    snapshot = nil
+                }
+                damagedDrafts = DraftStore.damagedDrafts(beside: recoveryDirectory)
                 workspace = recoveryDirectory
                 draftStore = store
                 if let snapshot {
@@ -355,7 +371,13 @@ final class ScanDocument: ObservableObject {
                     redactionReview = snapshot.review
                     if let saved = snapshot.saved { lastExport = (pages.map(\.version), saved.filename, saved.byteCount) }
                     selection = pages.first?.id
-                    if !pages.isEmpty { message = "Restored your previous document." }
+                    let current = Dictionary(uniqueKeysWithValues: pages.map { ($0.id, $0.version) })
+                    savedCopies = (snapshot.copies ?? []).map {
+                        (URL(fileURLWithPath: $0.path), $0.byteCount, $0.pages.compactMap { current[$0] })
+                    }
+                    if !pages.isEmpty {
+                        message = "Restored \(pages.count == 1 ? "1 page" : "\(pages.count) pages") from last time. Scans stay on this Mac until you clear them."
+                    }
                 }
                 let depth = recoveryDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents.count
                 let roots = Set(pages.compactMap { $0.file.resolvingSymlinksInPath().standardizedFileURL.pathComponents.dropFirst(depth).first })
@@ -365,7 +387,13 @@ final class ScanDocument: ObservableObject {
                     else { try? files.removeItem(at: url) }
                 }
                 pruneShares()
-                Task.detached(priority: .background) { DraftStore.sweepTemporaryFiles() }
+                maintenance = Task { [weak self] in
+                    while !Task.isCancelled {
+                        await Task.detached(priority: .background) { TemporaryFiles.sweep() }.value
+                        do { try await Task.sleep(for: .seconds(86400)) } catch { return }
+                        self?.pruneShares()
+                    }
+                }
             } else {
                 try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 workspace = directory
@@ -377,6 +405,7 @@ final class ScanDocument: ObservableObject {
     }
 
     deinit {
+        maintenance?.cancel()
         backgroundOCRWorker?.cancel()
         if draftStore == nil, let workspace { try? FileManager.default.removeItem(at: workspace) }
     }
@@ -388,12 +417,55 @@ final class ScanDocument: ObservableObject {
             let saved = lastExport.flatMap { export in
                 export.pages == pages.map(\.version) ? DraftStore.Export(filename: export.filename, byteCount: export.byteCount) : nil
             }
-            try draftStore.save(.init(pages: pages, date: documentDate, naming: pdfNaming, duplex: duplexOrder, review: redactionReview, saved: saved))
+            let current = Set(pages.map(\.version))
+            let copies = savedCopies.compactMap { copy -> DraftStore.SavedCopy? in
+                let kept = copy.pages.filter(current.contains).map(\.id)
+                return kept.isEmpty ? nil : .init(path: copy.url.path, byteCount: copy.byteCount, pages: kept)
+            }
+            try draftStore.save(.init(pages: pages, date: documentDate, naming: pdfNaming, duplex: duplexOrder,
+                                      review: redactionReview, saved: saved, copies: copies))
             return true
         } catch {
             errorMessage = "Could not save your recovery draft. " + error.localizedDescription
             return false
         }
+    }
+
+    /// True when each page, as edited now, is in a PDF that is still where the user saved it.
+    var everyPageIsInASavedPDF: Bool {
+        guard !pages.isEmpty else { return false }
+        let present = savedCopies.filter { copy in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: copy.url.path)
+            return (attributes?[.size] as? NSNumber)?.int64Value == copy.byteCount
+        }
+        return Set(present.flatMap(\.pages)).isSuperset(of: pages.map(\.version))
+    }
+
+    var canRemoveStoredScans: Bool { scanPass == nil && !workspaceLocked && !choosingFiles && inlineMarkup == nil }
+
+    @discardableResult
+    func removeStoredScans() -> Bool {
+        guard canRemoveStoredScans else { return false }
+        newDocument()
+        return pages.isEmpty && errorMessage == nil
+    }
+
+    func storedBytes() async -> Int64? {
+        guard let workspace else { return nil }
+        return await Task.detached(priority: .utility) { try? DocumentImport.storageUsed(in: workspace) }.value
+    }
+
+    func deleteDamagedDraft(_ url: URL) {
+        guard damagedDrafts.contains(url) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+            damagedDrafts.removeAll { $0 == url }
+        } catch { errorMessage = "Could not delete the damaged document. " + error.localizedDescription }
+    }
+
+    private func recordSavedCopy(of queuedPages: [DocumentPage], at url: URL, byteCount: Int64) {
+        savedCopies.removeAll { $0.url == url }
+        savedCopies.append((url, byteCount, queuedPages.map(\.version)))
     }
 
     private func pruneShares() {
@@ -532,6 +604,7 @@ final class ScanDocument: ObservableObject {
         blanksToReviewAfterPairing = []
         previousPageEdit = [:]
         lastExport = nil
+        savedCopies = []
         documentDate = nil
         pdfNaming.title = ""
         message = ""
@@ -1290,7 +1363,9 @@ final class ScanDocument: ObservableObject {
                 return try await worker.value
             } onCancel: { worker.cancel() }
             let result = prepared.result
+            if operation != .share { recordSavedCopy(of: queuedPages, at: destination, byteCount: result.fileSize) }
             if selectionOnly {
+                checkpoint()
                 let count = queuedPages.count
                 let size = ByteCountFormatter.string(fromByteCount: result.fileSize, countStyle: .file)
                 message = "Saved \(count) selected \(count == 1 ? "page" : "pages") to \(destination.lastPathComponent) (\(size))."
@@ -1718,6 +1793,15 @@ private struct WorkspaceView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The current scan queue contains pages or edits you haven’t exported.")
+        }
+        .alert("The last document couldn’t be opened", isPresented: Binding(
+            get: { document.newlyDamagedDraft != nil && document.errorMessage == nil },
+            set: { if !$0 { document.newlyDamagedDraft = nil } }
+        ), presenting: document.newlyDamagedDraft) { url in
+            Button("Show Files") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            Button("Not Now", role: .cancel) {}
+        } message: { _ in
+            Text("Its scans are kept in a separate folder, and you can start a new document. To delete them, go to Settings → Stored Scans.")
         }
         .alert("I Still Scan", isPresented: Binding(
             get: { document.errorMessage != nil },

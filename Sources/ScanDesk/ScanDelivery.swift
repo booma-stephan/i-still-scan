@@ -33,6 +33,11 @@ struct ScanDelivery {
         }.map(\.snapshot)
     }
 
+    /// True when the folder holds a scan that never reached the document.
+    func hasUnreceivedScans(in directory: URL) -> Bool {
+        Self.candidates(in: directory).contains { latest[$0.url]?.entry.stamp != $0.stamp }
+    }
+
     static func entry(_ url: URL) -> Entry? {
         guard url.isFileURL, let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               attrs[.type] as? FileAttributeType == .typeRegular,

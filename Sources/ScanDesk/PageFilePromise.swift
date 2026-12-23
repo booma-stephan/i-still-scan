@@ -60,7 +60,7 @@ final class PageFilePromise: NSObject, NSFilePromiseProviderDelegate {
 
         // The destination may request the copy even after the source page leaves the queue.
         let files = FileManager.default
-        let snapshot = files.temporaryDirectory.appendingPathComponent("scandesk-drag-\(UUID().uuidString)")
+        let snapshot = TemporaryFiles.url(.drag)
         let source = snapshot.appendingPathComponent(page.file.lastPathComponent)
         try files.createDirectory(at: snapshot, withIntermediateDirectories: false,
                                   attributes: [.posixPermissions: 0o700])

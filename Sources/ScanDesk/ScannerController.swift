@@ -433,14 +433,17 @@ final class ScannerController: NSObject, ObservableObject {
         job.scanner.requestCloseSession()
     }
 
-    private func resetJob(outcome: ScanOutcome = .failed) {
+    private func resetJob(outcome: ScanOutcome = .failed, sessionEnded: Bool = false) {
         guard let job else { return }
         timeout?.cancel()
         deliveryWatch?.cancel()
         job.scanner.delegate = nil
         if case let .scan(directory, _, _) = job.operation {
             onOrder?(job.ledger.orderedSnapshots)
-            if job.completed { try? FileManager.default.removeItem(at: directory) }
+            // After a timeout or lost connection the driver may still be writing, so the next launch clears that folder.
+            if job.completed || (sessionEnded && (outcome == .cancelled || !job.ledger.hasUnreceivedScans(in: directory))) {
+                try? FileManager.default.removeItem(at: directory)
+            }
         }
         self.job = nil
         isBusy = false
@@ -497,7 +500,7 @@ extension ScannerController: @preconcurrency ICDeviceBrowserDelegate, @preconcur
         guard job?.phase == .opening else { return }
         if let error {
             status = cancelRequested ? cancelSummary : "Could not open scanner. \(error.localizedDescription)"
-            resetJob(outcome: cancelRequested ? .cancelled : .failed)
+            resetJob(outcome: cancelRequested ? .cancelled : .failed, sessionEnded: true)
         } else if cancelRequested {
             finish(cancelSummary)
         } else {
@@ -531,7 +534,7 @@ extension ScannerController: @preconcurrency ICDeviceBrowserDelegate, @preconcur
             return
         }
         let outcome: ScanOutcome = job.completed ? .completed : .failed
-        resetJob(outcome: cancelRequested ? .cancelled : outcome)
+        resetJob(outcome: cancelRequested ? .cancelled : outcome, sessionEnded: true)
     }
 
     func scannerDevice(_ scanner: ICScannerDevice, didSelect functionalUnit: ICScannerFunctionalUnit, error: (any Error)?) {

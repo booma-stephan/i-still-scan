@@ -8,6 +8,13 @@ final class DraftStore {
         let byteCount: Int64
     }
 
+    /// A PDF the user saved, and the pages it holds.
+    struct SavedCopy: Codable {
+        let path: String
+        let byteCount: Int64
+        let pages: [UUID]
+    }
+
     struct Snapshot: Codable {
         let pages: [DocumentPage]
         let date: Date?
@@ -15,6 +22,7 @@ final class DraftStore {
         let duplex: DuplexOrder
         let review: RedactionReview?
         var saved: Export? = nil
+        var copies: [SavedCopy]? = nil
     }
 
     let directory: URL
@@ -37,20 +45,30 @@ final class DraftStore {
 
     deinit { close(lock) }
 
-    static func sweepTemporaryFiles() {
-        let fm = FileManager.default
-        let prefixes = ["scandesk-ocr-", "scandesk-export-", "scandesk-drag-", "scandesk-camera-"]
-        let items = (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
-        for url in items {
-            let name = url.lastPathComponent
-            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }),
-                  UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
-                  let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  attrs[.ownerAccountID] as? UInt32 == geteuid(),
-                  let modified = attrs[.modificationDate] as? Date, modified.timeIntervalSinceNow < -86400 else { continue }
-            try? fm.removeItem(at: url)
+    /// Move an unreadable draft aside so the app can start empty. Its files are kept for the user.
+    func setAsideDamagedDraft() throws -> URL {
+        let files = FileManager.default
+        let destination = directory.deletingLastPathComponent().appendingPathComponent(Self.damagedPrefix + UUID().uuidString)
+        try files.createDirectory(at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var location = destination
+        var policy = URLResourceValues()
+        policy.isExcludedFromBackup = true
+        try? location.setResourceValues(policy)
+        for item in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where item.lastPathComponent != "draft.lock" {
+            try files.moveItem(at: item, to: destination.appendingPathComponent(item.lastPathComponent))
         }
+        return destination
     }
+
+    static func damagedDrafts(beside directory: URL) -> [URL] {
+        let parent = directory.deletingLastPathComponent()
+        return ((try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(damagedPrefix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private static let damagedPrefix = "Damaged Draft "
 
     func read() throws -> Snapshot? {
         guard FileManager.default.fileExists(atPath: manifest.path) else { return nil }
